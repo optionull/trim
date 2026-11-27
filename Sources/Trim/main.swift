@@ -673,6 +673,9 @@ final class TrimWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
         makeSurface()
 
         if checking {
+            // A tiling window manager (yabai) only tiles windows it can resize: a window of a check keeps the size it
+            // is given.
+            window.styleMask.remove(.resizable)
             window.setFrame(NSRect(x: 0, y: 0, width: 1100, height: 760), display: false)
             view.layoutSubtreeIfNeeded()
         } else {

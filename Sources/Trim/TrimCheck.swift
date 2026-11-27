@@ -31,7 +31,15 @@ struct TrimCheck {
     }
 
     private func fail(_ text: String) -> Never {
-        print("trim check: FAILED: " + text)
+        // Steps depend on the window's size: a tiling window manager that put it in a slot makes them fail in ways that
+        // look like
+        // bugs (a card wraps, a diagram has no room), so a failure says when the window is not the size the check gave
+        // it.
+        var note = ""
+        if let frame = shell.window?.frame, abs(frame.width - 1100) > 2 || abs(frame.height - 760) > 2 {
+            note = " (the window is \(Int(frame.width)) x \(Int(frame.height)), not 1100 x 760: a tiling window manager resized it)"
+        }
+        print("trim check: FAILED: " + text + note)
         fflush(stdout)
         exit(1)
     }
