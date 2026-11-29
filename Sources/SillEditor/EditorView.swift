@@ -543,7 +543,15 @@ package final class EditorView: NSView {
     }
 
     /// The move of a precise scroll of `deltaY` points (positive: towards earlier lines) over the cell given.
-    package func pixelScroll(deltaX: CGFloat, deltaY: CGFloat, grid: Int, row: Int, col: Int, modifiers: String) {
+    package func pixelScroll(
+        deltaX rawX: CGFloat,
+        deltaY rawY: CGFloat,
+        grid: Int,
+        row: Int,
+        col: Int,
+        modifiers: String
+    ) {
+        let (deltaX, deltaY) = scroll.locked(deltaX: rawX, deltaY: rawY)
         if pixelSettle == nil || pixelGrid != grid {
             pixel.reset()
             pixelReported = 0
@@ -586,14 +594,15 @@ package final class EditorView: NSView {
     }
 
     override package func scrollWheel(with event: NSEvent) {
+        if event.phase == .began || event.phase == .mayBegin { scroll.reset() }
         if pixelScrolling, smoothScrolling, event.hasPreciseScrollingDeltas {
             pixelScroll(event)
             return
         }
         if event.phase == .began { scroll.reset() }
-        let steps = scroll.steps(
-            deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas
-        )
+        var (deltaX, deltaY) = (event.scrollingDeltaX, event.scrollingDeltaY)
+        if event.hasPreciseScrollingDeltas { (deltaX, deltaY) = scroll.locked(deltaX: deltaX, deltaY: deltaY) }
+        let steps = scroll.steps(deltaX: deltaX, deltaY: deltaY, precise: event.hasPreciseScrollingDeltas)
         guard !steps.isEmpty else { return }
         let (grid, row, col) = cell(event)
         // A notch of a mouse wheel is `wheelLinesPerStep` lines (a trackpad's steps are the lines it moved).
