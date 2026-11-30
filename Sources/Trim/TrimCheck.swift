@@ -3021,6 +3021,8 @@ struct TrimCheck {
         guard await top() == 1 else { await fail("a ten line file was scrolled up to line \(top())") }
         _ = await lua("vim.cmd('edit ' .. vim.fn.fnameescape('\(file)'))")
         _ = await lua("vim.cmd('normal! G')")
+        // (What an autocmd of the new buffer scheduled is done before the wheel begins.)
+        try? await Task.sleep(for: .milliseconds(300))
         for _ in 0 ..< 20 {
             move(1)
             try? await Task.sleep(for: .milliseconds(16))
@@ -3029,7 +3031,14 @@ struct TrimCheck {
         await wait("the text to settle at the end of a long file") { _ = editor.currentFrame; return !editor.isSliding }
         let rows = await lua("return vim.api.nvim_win_get_height(0)")?.integerValue.map(Int.init) ?? 0
         guard await top() == 400 - rows + 3
-        else { await fail("the last line of 400 should sit two rows off the bottom of \(rows): top \(top())") }
+        else {
+            let more =
+                await lua(
+                    "local w = {}; for _, x in ipairs(vim.api.nvim_list_wins()) do w[#w + 1] = x .. ':' .. vim.api.nvim_win_get_height(x) .. (vim.api.nvim_win_get_config(x).external and 'e' or '') end; return table.concat(w, ' ') .. ' so=' .. vim.o.scrolloff .. ' cur=' .. vim.api.nvim_get_current_win() .. ' buf=' .. vim.fn.expand('%:t') .. ' bot=' .. vim.fn.line('w$') .. ' ext=' .. tostring(require('trim.walk').ext)"
+                )?
+                .stringValue ?? "?"
+            await fail("the last line of 400 should sit two rows off the bottom of \(rows): top \(top()) [\(more)]")
+        }
         step("past the end the last line stays near the bottom of the window")
         _ = await lua("vim.cmd('normal! gg')")
         await wait("the text to be back at the top") { _ = editor.currentFrame; return !editor.isSliding }
@@ -3233,7 +3242,8 @@ struct TrimCheck {
         await waitAsync("the code of the first step beside the walkthrough") {
             await lua("""
             local win = require('trim.walk').win
-            return #vim.api.nvim_tabpage_list_wins(0) == 2 and win and vim.api.nvim_win_is_valid(win) and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)), ':t') .. ':' .. vim.api.nvim_win_get_cursor(win)[1]
+            -- The walkthrough is in a window of its own, standing in for one in the layout (empty), and the code is beside it.
+            return #vim.api.nvim_tabpage_list_wins(0) == 3 and win and vim.api.nvim_win_is_valid(win) and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)), ':t') .. ':' .. vim.api.nvim_win_get_cursor(win)[1]
             """)?.stringValue == "Pricing.cs:5"
         }
         guard await here().hasPrefix("pricing.walk.md") else { fail("the keyboard left the walkthrough") }
@@ -3394,11 +3404,14 @@ struct TrimCheck {
             }
             guard let strip = bar() else { fail("no animated picture on the screen") }
             let height = Double(shell.editor.metrics.height)
+            // A row of the document is where the part that is shown puts it on the screen.
+            func screenY(_ row: Int) -> Double {
+                let place = Double(shell.editor.screen.placements[shell.editor.screen.cursorGrid]?.row ?? 0)
+                return (Double(row) - shell.editor.viewportTop + place + 0.3) * height
+            }
             func point(_ fraction: Double, row: Int) -> CGPoint {
                 let track = ScrubStrip.track(width: strip.width)
-                return CGPoint(
-                    x: strip.left + track.from + (track.to - track.from) * fraction, y: (Double(row) + 0.3) * height
-                )
+                return CGPoint(x: strip.left + track.from + (track.to - track.from) * fraction, y: screenY(row))
             }
             guard let duration = DiagramStore.shared.entry(strip.id)?.playback?.diagram.duration, duration > 0
             else { fail("the animated picture has no length") }
@@ -3419,7 +3432,7 @@ struct TrimCheck {
             else { fail("a drag past the end did not hold at the end: \(player.seconds)") }
             shell.editor.scrubRelease()
             guard !player.isPaused else { fail("it did not go on playing after the drag, as it was playing before") }
-            let mark = CGPoint(x: strip.left + 10, y: (Double(strip.last) + 0.3) * height)
+            let mark = CGPoint(x: strip.left + 10, y: screenY(strip.last))
             guard shell.editor.scrubPress(at: mark), player.isPaused else { fail("the mark did not pause") }
             guard shell.editor.scrubPress(at: mark), !player.isPaused else { fail("the mark did not play again") }
             step("the bar under a diagram that moves: a press seeks, a drag follows it, the mark plays and pauses")
@@ -3431,13 +3444,13 @@ struct TrimCheck {
                 "a diagram with an animate block plays while it is on screen: pause and play with g<Space>, no clock when it is scrolled away"
             )
         }
-        // Scrolling a long walkthrough: the wheel carries the cursor along, and it is kept out of the blocks that are
-        // drawn (a cursor
-        // on lines with no height makes nvim scroll back to find it) and nothing is redrawn at every step; a trackpad
-        // gesture
-        // follows the finger, not nvim's jumps over the lines that have a card or a diagram under them (the text raced
-        // ahead of
-        // the finger by more and more).
+        // A walkthrough is shown whole, in a window of its own that nvim never scrolls: Trim moves what is shown, by
+        // the pixel.
+        // So a scroll leaves the cursor where it is and shows nothing that was hidden, a gesture goes one way, the keys
+        // that
+        // scroll or work from the top or bottom of the screen are Trim's, a click lands where it is drawn, drawn blocks
+        // are one
+        // step for j and k, and the window follows the place it stands in.
         _ = await lua("""
         local extra = {}
         for i = 1, 14 do
@@ -3447,60 +3460,223 @@ struct TrimCheck {
         vim.api.nvim_buf_set_lines(0, -1, -1, false, extra)
         """)
         try? await Task.sleep(for: .seconds(1.5))
+        _ = await lua("vim.cmd('normal! gg')")
+        try? await Task.sleep(for: .milliseconds(500))
         _ = await lua("""
-        vim.cmd('normal! gg')
         require('trim.walk').stats = { front = 0, follow = 0, show = 0, refresh = 0 }
         require('trim.mdstyle').stats.restyle = 0
         """)
         let wheelEditor = shell.editor!
-        let wheelGrid = wheelEditor.screen.cursorGrid
-        let wheelPlacement = wheelEditor.screen.placements[wheelGrid]
-        var tops: [Int] = []
-        for _ in 0 ..< 120 {
-            _ = await lua("vim.api.nvim_input_mouse('wheel', 'down', '', 0, 5, 5)")
-            await tops.append(lua("return vim.fn.line('w0')")?.integerValue.map(Int.init) ?? 0)
+        guard let tall = wheelEditor.screen.externalGrid, let slot = wheelEditor.screen.placements[tall],
+              let tallRows = wheelEditor.screen.grids[tall]?.rows, tallRows > slot.height * 2
+        else { fail("the walkthrough is not shown whole in a window of its own") }
+        let cellHeight = Double(wheelEditor.metrics.height)
+        func scrollEvent(dx: Int32, dy: Int32, phase: Int64) -> NSEvent? {
+            guard let cg = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0
+            ) else { return nil }
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            return NSEvent(cgEvent: cg)
         }
-        try? await Task.sleep(for: .milliseconds(700))
-        let work = await lua("""
-        local w, m = require('trim.walk').stats, require('trim.mdstyle').stats
-        local md = require('trim.mdstyle')
-        return vim.inspect({ restyle = m.restyle, front = w.front, show = w.show, top = vim.fn.line('w0'),
-          inside = md.block_at(vim.api.nvim_get_current_buf(), vim.fn.line('.')) or 0 })
-        """)?.stringValue ?? "nil"
-        guard let restyle = work.firstMatch(of: /restyle = (\d+)/).flatMap({ Int($0.1) }),
-              let front = work.firstMatch(of: /front = (\d+)/).flatMap({ Int($0.1) }),
-              let top = work.firstMatch(of: /top = (\d+)/).flatMap({ Int($0.1) }),
-              let inside = work.firstMatch(of: /inside = (\d+)/).flatMap({ Int($0.1) })
-        else { fail("no scroll statistics: \(work)") }
-        guard top > 40 else { fail("the walkthrough did not scroll: \(work)") }
-        guard restyle <= 4, front <= 4 else { fail("scrolling redrew too much (\(top) lines down): \(work)") }
-        guard zip(tops, tops.dropFirst()).allSatisfy({ $1 >= $0 })
-        else { fail("the window scrolled back in the middle of a scroll down: \(tops)") }
-        guard inside == 0 else { fail("scrolling left the cursor in a block that is drawn: \(work)") }
-        // A trackpad: 50 lines of finger movement, in small events.
-        _ = await lua("vim.cmd('normal! gg')")
-        try? await Task.sleep(for: .milliseconds(500))
-        wheelEditor.pixelScrolling = true
-        var gesture: [Int] = []
-        for _ in 0 ..< 200 {
-            wheelEditor.pixelScroll(
-                deltaX: 0, deltaY: -0.25 * wheelEditor.metrics.height, grid: wheelGrid,
-                row: (wheelPlacement?.row ?? 0) + 3,
-                col: (wheelPlacement?.col ?? 0) + 12, modifiers: ""
-            )
-            try? await Task.sleep(for: .milliseconds(8))
-            await gesture.append(lua("return vim.fn.line('w0')")?.integerValue.map(Int.init) ?? 0)
+        func gesture(dx: Int32, dy: Int32, events: Int) async -> [Double] {
+            var tops: [Double] = []
+            for index in 0 ..< events {
+                if let event = scrollEvent(dx: dx, dy: dy, phase: index == 0 ? 1 : 2) {
+                    wheelEditor.scrollWheel(with: event)
+                }
+                try? await Task.sleep(for: .milliseconds(8))
+                tops.append(wheelEditor.viewportTop)
+            }
+            return tops
         }
+        func nvimView() async -> String {
+            await lua(
+                "return vim.fn.line('.') .. ' ' .. vim.fn.line('w0') .. ' ' .. vim.fn.winsaveview().leftcol .. ' ' .. vim.fn.mode()"
+            )?
+                .stringValue ?? "?"
+        }
+        let beforeScroll = await nvimView()
+        // A swipe down that drifts sideways: 250 events, 5 points down and 3 across each.
+        let tops = await gesture(dx: 3, dy: -5, events: 250)
         try? await Task.sleep(for: .milliseconds(600))
-        let end = await lua("return vim.fn.line('w0')")?.integerValue.map(Int.init) ?? 0
-        let biggest = zip(gesture, gesture.dropFirst()).map { $1 - $0 }.max() ?? 0
-        // The finger moved 30 rows: nvim is a few lines of the document (each is at least a row) along, not 190 as it
-        // was.
-        guard end <= 60,
-              biggest <= 12 else { fail("the text raced ahead of the finger: top \(end), the biggest step \(biggest)") }
-        guard end >= 15 else { fail("the gesture did not scroll: top \(end)") }
+        guard await nvimView() == beforeScroll else {
+            await fail("a scroll moved nvim's cursor or window: \(beforeScroll), then \(nvimView())")
+        }
+        let moved = (tops.last ?? 0) - (tops.first ?? 0)
+        let steps = zip(tops, tops.dropFirst()).map { $1 - $0 }
+        guard moved > 40, (steps.min() ?? 0) >= 0, (steps.max() ?? 9) < 0.5 else {
+            fail(
+                "the part shown did not follow the finger evenly: moved \(moved), steps \(steps.min() ?? 0) to \(steps.max() ?? 0)"
+            )
+        }
+        let work = await lua("""
+        return vim.inspect({ restyle = require('trim.mdstyle').stats.restyle, front = require('trim.walk').stats.front,
+          show = require('trim.walk').stats.show })
+        """)?.stringValue ?? "nil"
+        guard work.contains("restyle = 0"), work.contains("front = 0"), work.contains("show = 0")
+        else { fail("scrolling made work of the cursor's: \(work)") }
+        // A swipe sideways does not scroll up and down.
+        let held = wheelEditor.viewportTop
+        _ = await gesture(dx: -12, dy: 2, events: 40)
+        guard abs(wheelEditor.viewportTop - held) < 0.01 else {
+            fail("a swipe sideways moved the text up and down: \(held), then \(wheelEditor.viewportTop)")
+        }
+        // The cursor is off the screen now (it did not move); a key brings what is shown back to it.
+        await keys("j")
+        await waitAsync("what is shown back at the cursor") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop && row < wheelEditor.viewportTop + Double(slot.height)
+        }
+        // The keys that scroll, from the top, the middle and the bottom of what is shown.
+        await keys("gg")
+        await waitAsync("the top") { wheelEditor.viewportTop == 0 }
+        await keys("<C-d>")
+        await waitAsync("half a screen down") {
+            wheelEditor.viewportTop >= Double(slot.height / 2) - 1 && wheelEditor.screen.cursorRow >= slot
+                .height / 2 - 1
+        }
+        // L and H: the last line that starts in what is shown, and the first (a line that began above it is not shown).
+        await keys("L")
+        await waitAsync("the bottom of what is shown") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop + Double(slot.height) / 2
+                && row < wheelEditor.viewportTop + Double(slot.height)
+        }
+        await keys("H")
+        await waitAsync("the top of what is shown") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop.rounded(.up)
+                && row < wheelEditor.viewportTop + Double(slot.height) / 2
+        }
+        await keys("<C-u>")
+        await keys("gg")
+        await waitAsync("the top again") { wheelEditor.viewportTop == 0 }
+        // A click lands where it is drawn: on a row of text near the middle of what is shown, after the walkthrough has
+        // been
+        // scrolled; a drag along it selects.
+        _ = await lua("vim.fn.search('## Extra 3')")
+        await waitAsync("what is shown at the third extra step") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop && row < wheelEditor.viewportTop + Double(slot.height)
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+        // A little more by the finger, so what is shown is not on a whole row.
+        _ = await gesture(dx: 0, dy: -5, events: 3)
+        func textRow() -> Int? {
+            guard let grid = wheelEditor.screen.grids[tall] else { return nil }
+            let middle = Int(wheelEditor.viewportTop) + slot.height / 2
+            var best: (row: Int, distance: Int)?
+            for row in Int(wheelEditor.viewportTop.rounded(.up)) + 2 ..< min(
+                Int(wheelEditor.viewportTop) + slot.height - 2,
+                grid.rows
+            ) {
+                let text = (0 ..< grid.cols).map { grid[row, $0].text.isEmpty ? " " : grid[row, $0].text }.joined()
+                guard ["Prose with", "Totals are", "adds the line", "Tax is a"].contains(where: { text.contains($0) })
+                else { continue }
+                if best == nil || abs(row - middle) < best!.distance { best = (row, abs(row - middle)) }
+            }
+            return best?.row
+        }
+        guard let clicked = textRow() else { fail("no line of text in what is shown to click on") }
+        func mouse(_ type: NSEvent.EventType, row: Int, col: Int) {
+            let y = (Double(row) - wheelEditor.viewportTop + Double(slot.row) + 0.5) * cellHeight
+            let x = (Double(slot.col + col) + 0.5) * Double(wheelEditor.metrics.width)
+            let inWindow = wheelEditor.convert(CGPoint(x: x, y: y), to: nil)
+            guard let event = NSEvent.mouseEvent(
+                with: type, location: inWindow, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: shell.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ) else { fail("no mouse event") }
+            switch type {
+            case .leftMouseDown: wheelEditor.mouseDown(with: event)
+            case .leftMouseDragged: wheelEditor.mouseDragged(with: event)
+            default: wheelEditor.mouseUp(with: event)
+            }
+        }
+        mouse(.leftMouseDown, row: clicked, col: 4)
+        mouse(.leftMouseUp, row: clicked, col: 4)
+        await waitAsync("the cursor where it was clicked") { wheelEditor.screen.cursorRow == clicked }
+        mouse(.leftMouseDown, row: clicked, col: 4)
+        mouse(.leftMouseDragged, row: clicked, col: 30)
+        mouse(.leftMouseUp, row: clicked, col: 30)
+        await waitAsync("a drag selects") {
+            await nvimView().hasSuffix(" v") && wheelEditor.screen.cursorRow == clicked
+        }
+        await keys("<Esc>")
+        // j and k step over what is drawn as one step: a table, a callout or a picture; { and } do not stop inside one.
+        let blocks = await lua("""
+        local md = require('trim.mdstyle')
+        local buf = vim.api.nvim_get_current_buf()
+        local table_block, picture
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        for _, b in ipairs(md.blocks[buf]) do
+          if not table_block and lines[b.first]:match('^|') then table_block = b end
+          if not picture and lines[b.first]:match('^```mermaid') then
+            for l = b.first + 1, b.last - 1 do if lines[l] == '' then picture = b end end
+          end
+        end
+        return vim.inspect({ table_first = table_block and table_block.first, table_last = table_block and table_block.last,
+          picture_first = picture and picture.first, picture_last = picture and picture.last })
+        """)?.stringValue ?? "nil"
+        var numbers: [String: Int] = [:]
+        for match in blocks.matches(of: /(\w+) = (\d+)/) {
+            numbers[String(match.1)] = Int(match.2)
+        }
+        func number(_ name: String) -> Int? { numbers[name] }
+        guard let tableFirst = number("table_first"), let tableLast = number("table_last"),
+              let pictureFirst = number("picture_first"), let pictureLast = number("picture_last")
+        else { fail("no table and picture blocks to move over: \(blocks)") }
+        func line() async -> Int { await lua("return vim.fn.line('.')")?.integerValue.map(Int.init) ?? 0 }
+        _ = await lua("vim.api.nvim_win_set_cursor(0, { \(tableFirst - 1), 0 })")
+        await keys("j")
+        await waitAsync("j over the table") { await line() == tableLast + 1 }
+        await keys("k")
+        await waitAsync("k back over it") { await line() == tableFirst - 1 }
+        _ = await lua("vim.api.nvim_win_set_cursor(0, { \(pictureFirst - 3), 0 })")
+        await keys("}")
+        try? await Task.sleep(for: .milliseconds(300))
+        let first = await line()
+        await keys("}")
+        try? await Task.sleep(for: .milliseconds(300))
+        let second = await line()
+        guard !(first >= pictureFirst && first <= pictureLast),
+              !(second >= pictureFirst && second <= pictureLast)
+        else {
+            fail(
+                "} stopped inside a picture's source: \(first), then \(second) (the picture is lines \(pictureFirst) to \(pictureLast))"
+            )
+        }
+        guard second > pictureLast || first > pictureLast else {
+            fail("} did not go past the picture: \(first), then \(second)")
+        }
+        await keys("ge")
+        // The window follows the place it stands in (with the code beside it gone, the place is the whole width).
+        _ =
+            await lua(
+                "local w = require('trim.walk').win; if w and vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end"
+            )
+        await waitAsync("the walkthrough as wide as the editor") {
+            (wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0) > 70
+        }
+        let width = wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0
+        let size = shell.window.contentView?.frame.size ?? NSSize(width: 1100, height: 760)
+        shell.window.setContentSize(NSSize(width: size.width - 300, height: size.height))
+        await waitAsync("the window as wide as the place it stands in") {
+            let now = wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0
+            return now > 0 && now < width && now == wheelEditor.screen.placements[wheelEditor.screen.externalGrid ?? 0]?
+                .width
+        }
+        shell.window.setContentSize(size)
+        // Another file comes into it: the walkthrough steps aside (and is whole again when it is back).
+        let walkthroughFile = await lua("return vim.api.nvim_buf_get_name(0)")?.stringValue ?? ""
+        _ = await lua("vim.cmd('edit src/Pricing.cs')")
+        await waitAsync("the walkthrough stepping aside for a file") {
+            let name = await lua("return vim.fn.expand('%:t')")?.stringValue
+            return wheelEditor.screen.externalGrid == nil && name == "Pricing.cs"
+        }
+        _ = await lua("vim.cmd('edit ' .. vim.fn.fnameescape('\(walkthroughFile)'))")
+        await waitAsync("the walkthrough whole again") { wheelEditor.screen.externalGrid != nil }
         step(
-            "scrolling a long walkthrough: the wheel keeps the cursor out of drawn blocks and redraws nothing at every step; a trackpad follows the finger over lines that have a card or a diagram under them"
+            "a walkthrough is shown whole in a window nvim never scrolls: a scroll keeps the cursor and does no work of its own, a gesture has one axis, the screen keys, clicks and drags work on what is drawn, drawn blocks are one step for j k { }, it follows its place and steps aside for a file"
         )
         _ = try? await shell.session.channel.lua("vim.cmd('only'); vim.cmd('silent! %bwipeout!')")
     }

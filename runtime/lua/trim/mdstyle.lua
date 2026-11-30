@@ -290,6 +290,14 @@ function M.scrolled(_, _)
   return vim.uv.hrtime() - M.wheel_at < 150e6
 end
 
+local timers = {}
+local function later(buf, ms)
+  local timer = timers[buf] or vim.uv.new_timer()
+  timers[buf] = timer
+  timer:stop()
+  timer:start(ms, 0, vim.schedule_wrap(function() M.restyle(buf) end))
+end
+
 local last_line = {}
 
 --- Where a block (a drawn table, callout or diagram) is entered by the cursor. Moving there with the keys opens it at once
@@ -325,14 +333,6 @@ function M.on_cursor(buf)
   else
     M.restyle(buf)
   end
-end
-
-local timers = {}
-local function later(buf, ms)
-  local timer = timers[buf] or vim.uv.new_timer()
-  timers[buf] = timer
-  timer:stop()
-  timer:start(ms, 0, vim.schedule_wrap(function() M.restyle(buf) end))
 end
 
 --- Any markdown buffer gets this, as it is edited; a walkthrough's text is dressed by trim.walk, which calls `apply` with

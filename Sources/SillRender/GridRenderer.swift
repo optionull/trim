@@ -33,6 +33,8 @@ public struct Frame: Sendable {
 
     /// Windows sliding to where nvim scrolled them, by grid.
     public var scrolls: [Int: ScrollAnimation] = [:]
+    /// Grids taller than the place they are shown in: how many rows from their top the part shown starts (not whole).
+    public var viewports: [Int: Float] = [:]
 
     /// A window part-way through a smooth scroll: the rows it showed before, how many lines it moved (down positive),
     /// and how far along the slide is, 0 to 1.
@@ -437,8 +439,21 @@ public final class GridRenderer {
                     )
                 }
             }
-            for row in 0 ..< visible {
-                add(buffer, row: row, key: RowKey(grid: grid, row: row), y: Float(row) * cellHeight + slide)
+            let viewport = frame.viewports[grid]
+            if let viewport {
+                // A tall grid shown through a window of its own height: the rows from the one the offset is in, shifted
+                // up by
+                // the rest of it, and clipped to the window.
+                let first = max(Int(viewport.rounded(.down)), 0)
+                let rest = (viewport - Float(first)) * cellHeight
+                let shownRows = min(placement.height, max(screenRows - placement.row, 0))
+                for row in first ..< min(first + shownRows + 1, buffer.rows) {
+                    add(buffer, row: row, key: RowKey(grid: grid, row: row), y: Float(row - first) * cellHeight - rest)
+                }
+            } else {
+                for row in 0 ..< visible {
+                    add(buffer, row: row, key: RowKey(grid: grid, row: row), y: Float(row) * cellHeight + slide)
+                }
             }
             let decorationStart = layers.rects.count
             layers.rects.append(contentsOf: decorations)
@@ -446,14 +461,25 @@ public final class GridRenderer {
                 backgrounds: backgroundStart ..< decorationStart, glyphs: glyphStart ..< layers.glyphs.count,
                 decorations: decorationStart ..< layers.rects.count
             )
-            if slide != 0 {
+            if viewport != nil {
+                layer.clip = MTLScissorRect(
+                    x: Int(Float(placement.col) * cellWidth), y: Int(Float(placement.row) * cellHeight),
+                    width: Int(Float(placement.width) * cellWidth), height: Int(Float(placement.height) * cellHeight)
+                )
+            } else if slide != 0 {
                 layer.clip = MTLScissorRect(
                     x: Int(Float(placement.col) * cellWidth), y: Int(Float(placement.row) * cellHeight),
                     width: Int(Float(placement.width) * cellWidth), height: Int(Float(visible) * cellHeight)
                 )
             }
             if grid == screen.cursorGrid, let cursor = frame.cursor, slide == 0 {
-                let (rect, glyph) = cursorInstances(cursor, buffer: buffer, screen: screen, placement: placement)
+                var (rect, glyph) = cursorInstances(cursor, buffer: buffer, screen: screen, placement: placement)
+                if let viewport {
+                    // Where the cursor is in the part shown: not drawn when its row is out of it.
+                    let shifted = Float(viewport) * cellHeight
+                    rect.origin.y -= shifted
+                    glyph?.origin.y -= shifted
+                }
                 layer.cursor = layers.rects.count ..< layers.rects.count + 1
                 layers.rects.append(rect)
                 if let glyph {

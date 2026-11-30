@@ -74,6 +74,57 @@ struct ScreenTests {
     }
 }
 
+@Suite("a window shown whole")
+struct ExternalWindowTests {
+    private func screen() -> Screen {
+        var screen = Screen()
+        screen.apply(.gridResize(grid: 1, width: 120, height: 40))
+        screen.apply(.gridResize(grid: 2, width: 60, height: 38))
+        screen.apply(.gridResize(grid: 3, width: 59, height: 38))
+        screen.apply(.winPos(grid: 2, win: 1000, row: 0, col: 0, width: 60, height: 38))
+        screen.apply(.winPos(grid: 3, win: 1001, row: 0, col: 61, width: 59, height: 38))
+        screen.apply(.gridResize(grid: 5, width: 60, height: 500))
+        screen.apply(.winExternalPos(grid: 5, win: 1005))
+        return screen
+    }
+
+    @Test("it is shown where the window it stands in is, as high as that, whatever its own height")
+    func placed() {
+        let screen = screen()
+        #expect(screen.externalGrid == 5)
+        let placement = screen.placements[5]
+        #expect(placement?.row == 0 && placement?.col == 0 && placement?.width == 60 && placement?.height == 38)
+        #expect(screen.grids[5]?.rows == 500)
+    }
+
+    @Test("the window it stands in is the one the runtime named, and not the first window")
+    func slot() {
+        var screen = screen()
+        #expect(screen.externalHostGrid == 2, "until told, the first")
+        screen.externalSlotWin = 1001
+        #expect(screen.externalHostGrid == 3)
+        let placement = screen.placements[5]
+        #expect(placement?.col == 61 && placement?.width == 59, "\(String(describing: placement))")
+    }
+
+    @Test("it follows its window when that moves or is made narrower, and is no wider than its grid")
+    func follows() {
+        var screen = screen()
+        screen.apply(.winPos(grid: 2, win: 1000, row: 1, col: 0, width: 40, height: 30))
+        let placement = screen.placements[5]
+        #expect(placement?.row == 1 && placement?.width == 40 && placement?.height == 30)
+        screen.apply(.winPos(grid: 2, win: 1000, row: 1, col: 0, width: 90, height: 30))
+        #expect(screen.placements[5]?.width == 60, "not wider than the grid it draws")
+    }
+
+    @Test("closing it ends the mode")
+    func closed() {
+        var screen = screen()
+        screen.apply(.winClose(grid: 5))
+        #expect(screen.externalGrid == nil && screen.placements[5] == nil)
+    }
+}
+
 @Suite("hit testing")
 struct HitTests {
     @Test("a click goes to the grid on top, in its own cells")

@@ -174,6 +174,117 @@ function M.render(path, json)
   end
   M.state[buf] = { steps = steps, jumps = jumps, cards = cards, stale = model.stale or 0, title = model.title }
   M.models[buf] = { path = path, json = json }
+  vim.schedule(function() M.fit_external(buf) end)
+end
+
+-- A walkthrough is shown whole: in a window of its own (an external window, nvim's name for one a UI places) as tall as its
+-- text, which Trim draws through a viewport it scrolls by the pixel itself. nvim never scrolls it, so a scroll neither
+-- carries the cursor along nor reveals what is under it, and what is drawn does not move by whole lines. The window it stood
+-- in (`slot`) keeps its place in the layout, with an empty buffer, and Trim shows the walkthrough there.
+M.ext = nil
+M.slot = nil
+M.shown = nil
+M.placeholder = nil
+M.suppressed = nil
+local opening = false
+local fitted = -1
+
+local function placeholder_buffer()
+  if M.placeholder and api.nvim_buf_is_valid(M.placeholder) then return M.placeholder end
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden, vim.bo[buf].buftype, vim.bo[buf].swapfile = 'hide', 'nofile', false
+  M.placeholder = buf
+  return buf
+end
+
+local function valid(win) return win ~= nil and api.nvim_win_is_valid(win) end
+
+--- Shows `buf` (a walkthrough, in the current window) in a window of its own.
+function M.open_external(buf)
+  if opening or not api.nvim_buf_is_loaded(buf) or M.suppressed == buf then return end
+  if valid(M.ext) then
+    if api.nvim_win_get_buf(M.ext) == buf then return end
+    M.close_external()
+  end
+  local slot = api.nvim_get_current_win()
+  local config = api.nvim_win_get_config(slot)
+  if config.relative ~= '' or config.external or api.nvim_win_get_buf(slot) ~= buf then return end
+  opening = true
+  local ok, win = pcall(api.nvim_open_win, buf, true, {
+    external = true, width = api.nvim_win_get_width(slot), height = api.nvim_win_get_height(slot),
+  })
+  if ok then
+    for _, name in ipairs({ 'wrap', 'conceallevel', 'concealcursor', 'number', 'relativenumber', 'signcolumn', 'foldcolumn', 'linebreak', 'breakindent' }) do
+      pcall(function() vim.wo[win][name] = vim.wo[slot][name] end)
+    end
+    pcall(api.nvim_win_set_cursor, win, api.nvim_win_get_cursor(slot))
+    M.ext, M.slot, M.shown, fitted = win, slot, buf, -1
+    api.nvim_win_set_buf(slot, placeholder_buffer())
+    if M.tell then M.tell('trim_external_slot', tostring(slot)) end
+  end
+  opening = false
+  if ok then M.fit_external(buf) end
+end
+
+--- The walkthrough goes back to the window it stood in (another file was opened, or the window was quit).
+function M.close_external(newbuf)
+  local ext, slot, buf = M.ext, M.slot, M.shown
+  M.ext, M.slot, M.shown = nil, nil, nil
+  opening = true
+  if valid(slot) then
+    pcall(api.nvim_win_set_buf, slot, newbuf or buf)
+    pcall(api.nvim_win_set_cursor, slot, valid(ext) and api.nvim_win_get_cursor(ext) or { 1, 0 })
+    pcall(api.nvim_set_current_win, slot)
+  end
+  if valid(ext) then pcall(api.nvim_win_close, ext, true) end
+  opening = false
+  if M.tell then M.tell('trim_external_slot', '0') end
+end
+
+--- Another buffer came into the window of a walkthrough (a file opened): the walkthrough steps aside.
+function M.check_external()
+  if opening or not valid(M.ext) then return end
+  local buf = api.nvim_win_get_buf(M.ext)
+  if buf ~= M.shown then M.close_external(buf) end
+  if M.suppressed and api.nvim_get_current_buf() ~= M.suppressed then M.suppressed = nil end
+end
+
+--- The window as tall as the text and as wide as the place it stands in.
+function M.fit_external(buf)
+  if not valid(M.ext) or not valid(M.slot) or not api.nvim_buf_is_loaded(buf) or api.nvim_win_get_buf(M.ext) ~= buf then return end
+  local height = math.max(api.nvim_win_text_height(M.ext, {}).all + 2, api.nvim_win_get_height(M.slot))
+  local width = api.nvim_win_get_width(M.slot)
+  local key = height * 10000 + width
+  if key == fitted then return end
+  fitted = key
+  api.nvim_win_set_config(M.ext, { width = width, height = height })
+end
+
+--- Puts the cursor on the line that starts at row `row` (0-based, in the whole window) or the last one that starts before it;
+--- with `after`, the first line that starts at or after it (the top of what is shown: a line that began above it is not shown).
+function M.goto_row(row, after)
+  local win = M.ext
+  if not valid(win) then return end
+  local buf = api.nvim_win_get_buf(win)
+  local count = api.nvim_buf_line_count(buf)
+  local md = require('trim.mdstyle')
+  -- The row a line is drawn on (its text: the rows of a card or a picture around it are not it), as the cursor sits there.
+  local target
+  for line = 1, count do
+    local index = md.block_at(buf, line)
+    if not (index and md.inside[buf] ~= index) then
+      local at = vim.fn.screenpos(win, line, 1).row - 1
+      if at >= 0 then
+        if after then
+          if at >= row then target = line break end
+        else
+          if at > row then break end
+          target = line
+        end
+      end
+    end
+  end
+  api.nvim_win_set_cursor(win, { target or count, 0 })
 end
 
 --- The code a cursor line belongs to: the last anchor above it in its step, else the step's first.
@@ -197,6 +308,8 @@ local function show(jump, enter)
   M.stats.show = M.stats.show + 1
   local here = api.nvim_get_current_win()
   if not (M.win and api.nvim_win_is_valid(M.win)) or M.win == here then
+    -- A window of its own is not in the layout: the split is made from the place it stands in.
+    if valid(M.slot) and here == M.ext then api.nvim_set_current_win(M.slot) end
     vim.cmd('rightbelow vsplit')
     M.win = api.nvim_get_current_win()
     api.nvim_set_current_win(here)
@@ -283,6 +396,71 @@ local function request(tell, buf)
   end))
 end
 
+--- The line `dir` (1 down, -1 up) from `line`, a drawn block (table, callout, diagram) being one step: the line past it. Inside a
+--- block that is open (its source shows, the cursor in it) lines are lines. Nil at the ends.
+local function hop(buf, line, dir)
+  local md = require('trim.mdstyle')
+  local count = api.nvim_buf_line_count(buf)
+  local here = md.block_at(buf, line)
+  local target = line + dir
+  while target >= 1 and target <= count do
+    local index = md.block_at(buf, target)
+    if not index or index == here or md.inside[buf] == index then return target end
+    local block = md.blocks[buf][index]
+    target = dir > 0 and block.last + 1 or block.first - 1
+  end
+end
+
+--- `j` and `k` over what is drawn: the count is in steps as the eye sees them (a table, a picture, a callout is one).
+local function vertical(dir)
+  return function()
+    local buf = api.nvim_get_current_buf()
+    local line = api.nvim_win_get_cursor(0)[1]
+    local target = line
+    for _ = 1, vim.v.count1 do
+      local next = hop(buf, target, dir)
+      if not next then break end
+      target = next
+    end
+    if target == line then return '' end
+    return math.abs(target - line) .. (dir > 0 and 'j' or 'k')
+  end
+end
+
+--- `{` and `}`: to the next blank line that is not in a drawn block (a block is text, its own blank lines are not breaks).
+local function paragraph(dir)
+  return function()
+    local buf = api.nvim_get_current_buf()
+    local md = require('trim.mdstyle')
+    local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+    local count = #lines
+    local function blank(l) return lines[l] ~= nil and lines[l]:match('^%s*$') ~= nil and not md.block_at(buf, l) end
+    local line = api.nvim_win_get_cursor(0)[1]
+    for _ = 1, vim.v.count1 do
+      local target = line + dir
+      while target >= 1 and target <= count and blank(target) do target = target + dir end
+      while target >= 1 and target <= count and not blank(target) do target = target + dir end
+      line = math.min(math.max(target, 1), count)
+    end
+    api.nvim_win_set_cursor(0, { line, 0 })
+  end
+end
+
+--- `ge` and `gE`: into the next or previous drawn block, to edit its source.
+local function enter_block(dir)
+  return function()
+    local buf = api.nvim_get_current_buf()
+    local md = require('trim.mdstyle')
+    local line = api.nvim_win_get_cursor(0)[1]
+    local best
+    for _, block in ipairs(md.blocks[buf] or {}) do
+      if dir > 0 and block.first > line and (not best or block.first < best.first) then best = block end
+      if dir < 0 and block.last < line and (not best or block.first > best.first) then best = block end
+    end
+    if best then api.nvim_win_set_cursor(0, { best.first, 0 }) end
+  end
+end
+
 --- Keys and window options of a walkthrough buffer, bound where it is shown.
 local function bind(tell, buf)
   if vim.b[buf].trim_walk_bound then return end
@@ -294,6 +472,32 @@ local function bind(tell, buf)
   end
   local function map(lhs, fn, desc) vim.keymap.set('n', lhs, fn, { buffer = buf, silent = true, desc = desc }) end
   map(']]', function() step(1) end, 'Walkthrough: next step')
+  -- Drawn blocks are one step for j and k, and not paragraph breaks for { and }; ge and gE go into one to edit it.
+  for _, mode in ipairs({ 'n', 'x', 'o' }) do
+    for _, key in ipairs({ 'j', '<Down>' }) do
+      vim.keymap.set(mode, key, vertical(1), { buffer = buf, expr = true, silent = true, desc = 'Walkthrough: down' })
+    end
+    for _, key in ipairs({ 'k', '<Up>' }) do
+      vim.keymap.set(mode, key, vertical(-1), { buffer = buf, expr = true, silent = true, desc = 'Walkthrough: up' })
+    end
+  end
+  for _, mode in ipairs({ 'n', 'x' }) do
+    vim.keymap.set(mode, '}', paragraph(1), { buffer = buf, silent = true, desc = 'Walkthrough: next paragraph' })
+    vim.keymap.set(mode, '{', paragraph(-1), { buffer = buf, silent = true, desc = 'Walkthrough: previous paragraph' })
+  end
+  map('ge', enter_block(1), 'Walkthrough: into the next block')
+  map('gE', enter_block(-1), 'Walkthrough: into the previous block')
+  -- The window is as tall as the text, so the keys that scroll or work from the top, middle or bottom of it are Trim's: they
+  -- ask for the part it shows (the cursor goes there, or the part comes to the cursor).
+  for _, key in ipairs({ '<C-d>', '<C-u>', '<C-f>', '<C-b>', '<C-e>', '<C-y>', 'H', 'M', 'L' }) do
+    for _, mode in ipairs({ 'n', 'x' }) do
+      vim.keymap.set(mode, key, function() tell('trim_view', vim.fn.keytrans(vim.keycode(key)) .. ':' .. vim.v.count1) end,
+        { buffer = buf, silent = true, desc = 'Walkthrough: ' .. key })
+    end
+  end
+  for _, key in ipairs({ 'zt', 'zz', 'zb', 'z<CR>', 'z.', 'z-' }) do
+    map(key, function() tell('trim_view', key .. ':1') end, 'Walkthrough: ' .. key)
+  end
   -- A diagram that moves: pause and play, a second back or forward, from the start.
   map('g<Space>', function() tell('trim_diagram', 'toggle') end, 'Walkthrough: pause or play the diagrams')
   map('g<Left>', function() tell('trim_diagram', 'back') end, 'Walkthrough: diagrams back a second')
@@ -312,6 +516,25 @@ end
 --- Starts watching for walkthroughs: dressing them as they open and change, and the companion following the cursor.
 function M.setup(tell)
   local g = api.nvim_create_augroup('TrimWalk', { clear = true })
+  M.tell = tell
+  -- A walkthrough is shown whole in a window of its own (see above), and steps aside when another file comes into it.
+  api.nvim_create_autocmd('BufWinEnter', {
+    group = g, pattern = '*.walk.md', callback = function(event) vim.schedule(function() M.open_external(event.buf) end) end,
+  })
+  api.nvim_create_autocmd('BufEnter', { group = g, callback = function() vim.schedule(M.check_external) end })
+  api.nvim_create_autocmd('WinClosed', {
+    group = g,
+    callback = function(event)
+      if tonumber(event.match) == M.ext then
+        -- Quit: the walkthrough is where it was, scrolled by nvim as any text, until another file comes and goes.
+        M.suppressed = M.shown
+        vim.schedule(M.close_external)
+      end
+    end,
+  })
+  api.nvim_create_autocmd({ 'WinResized', 'VimResized', 'TextChanged', 'TextChangedI' }, {
+    group = g, callback = function() if M.shown then vim.schedule(function() M.fit_external(M.shown) end) end end,
+  })
   api.nvim_create_autocmd({ 'BufReadPost', 'BufEnter', 'BufWritePost', 'FileChangedShellPost', 'TextChanged', 'InsertLeave' }, {
     group = g, pattern = '*.walk.md',
     callback = function(event)
@@ -371,6 +594,7 @@ function M.setup(tell)
     if api.nvim_buf_is_loaded(buf) and api.nvim_buf_get_name(buf):match('%.walk%.md$') then
       bind(tell, buf)
       request(tell, buf)
+      if api.nvim_get_current_buf() == buf then M.open_external(buf) end
     end
   end
 end

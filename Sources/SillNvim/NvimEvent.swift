@@ -107,6 +107,7 @@ public enum NvimEvent: Sendable {
         grid: Int, win: Int, anchor: String, anchorGrid: Int, anchorRow: Double, anchorCol: Double, zindex: Int,
         compindex: Int, screenRow: Int, screenCol: Int
     )
+    case winExternalPos(grid: Int, win: Int)
     case winHide(grid: Int)
     case winClose(grid: Int)
     case gridDestroy(grid: Int)
@@ -305,6 +306,11 @@ public enum NvimEvent: Sendable {
                         grid: a[0].intValue, win: a[1].intValue, row: a[2].intValue, col: a[3].intValue,
                         width: a[4].intValue, height: a[5].intValue
                     ))
+                }
+            case "win_external_pos":
+                for args in eventArgs {
+                    guard let a = args.arrayValue, a.count >= 2 else { continue }
+                    events.append(.winExternalPos(grid: a[0].intValue, win: a[1].intValue))
                 }
             case "win_float_pos":
                 for args in eventArgs {
