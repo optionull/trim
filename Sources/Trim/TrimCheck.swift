@@ -3462,11 +3462,22 @@ struct TrimCheck {
         try? await Task.sleep(for: .seconds(1.5))
         _ = await lua("vim.cmd('normal! gg')")
         try? await Task.sleep(for: .milliseconds(500))
+        let wheelEditor = shell.editor!
+        // With the code beside it gone the place the walkthrough stands in is the whole width, and stays so: the code
+        // beside
+        // follows the cursor and would change the width (and so where the text wraps) in the middle of the steps below.
+        _ =
+            await lua(
+                "local w = require('trim.walk').win; if w and vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end"
+            )
+        await waitAsync("the walkthrough as wide as the editor") {
+            (wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0) > 70
+        }
+        try? await Task.sleep(for: .milliseconds(800))
         _ = await lua("""
         require('trim.walk').stats = { front = 0, follow = 0, show = 0, refresh = 0 }
         require('trim.mdstyle').stats.restyle = 0
         """)
-        let wheelEditor = shell.editor!
         guard let tall = wheelEditor.screen.externalGrid, let slot = wheelEditor.screen.placements[tall],
               let tallRows = wheelEditor.screen.grids[tall]?.rows, tallRows > slot.height * 2
         else { fail("the walkthrough is not shown whole in a window of its own") }
@@ -3554,10 +3565,17 @@ struct TrimCheck {
         // A click lands where it is drawn: on a row of text near the middle of what is shown, after the walkthrough has
         // been
         // scrolled; a drag along it selects.
-        _ = await lua("vim.fn.search('## Extra 3')")
+        // (A cursor that moves within a third of a second of a scroll does not bring what is shown to it.)
+        try? await Task.sleep(for: .milliseconds(500))
+        _ = await lua("""
+        for number, text in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          if text == '## Extra 3' then vim.api.nvim_win_set_cursor(0, { number, 0 }) break end
+        end
+        """)
         await waitAsync("what is shown at the third extra step") {
             let row = Double(wheelEditor.screen.cursorRow)
-            return row >= wheelEditor.viewportTop && row < wheelEditor.viewportTop + Double(slot.height)
+            return wheelEditor.viewportTop > 20 && row >= wheelEditor.viewportTop
+                && row < wheelEditor.viewportTop + Double(slot.height)
         }
         try? await Task.sleep(for: .milliseconds(400))
         // A little more by the finger, so what is shown is not on a whole row.
@@ -3571,8 +3589,7 @@ struct TrimCheck {
                 grid.rows
             ) {
                 let text = (0 ..< grid.cols).map { grid[row, $0].text.isEmpty ? " " : grid[row, $0].text }.joined()
-                guard ["Prose with", "Totals are", "adds the line", "Tax is a"].contains(where: { text.contains($0) })
-                else { continue }
+                guard text.contains("Prose with") else { continue }
                 if best == nil || abs(row - middle) < best!.distance { best = (row, abs(row - middle)) }
             }
             return best?.row
@@ -3592,9 +3609,24 @@ struct TrimCheck {
             default: wheelEditor.mouseUp(with: event)
             }
         }
+        let topAtClick = wheelEditor.viewportTop
         mouse(.leftMouseDown, row: clicked, col: 4)
         mouse(.leftMouseUp, row: clicked, col: 4)
-        await waitAsync("the cursor where it was clicked") { wheelEditor.screen.cursorRow == clicked }
+        for _ in 0 ..< 150
+            where wheelEditor.screen.cursorRow != clicked
+        {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        if wheelEditor.screen.cursorRow != clicked {
+            let info =
+                await lua(
+                    "return vim.fn.line('.') .. ':' .. vim.fn.col('.') .. ' ' .. vim.fn.mode() .. ' ' .. vim.fn.getline('.'):sub(1, 40)"
+                )?
+                .stringValue ?? "?"
+            fail(
+                "a click on row \(clicked) put the cursor on row \(wheelEditor.screen.cursorRow) (the part shown began at \(topAtClick), now \(wheelEditor.viewportTop)); nvim: \(info)"
+            )
+        }
         mouse(.leftMouseDown, row: clicked, col: 4)
         mouse(.leftMouseDragged, row: clicked, col: 30)
         mouse(.leftMouseUp, row: clicked, col: 30)
@@ -3606,16 +3638,18 @@ struct TrimCheck {
         let blocks = await lua("""
         local md = require('trim.mdstyle')
         local buf = vim.api.nvim_get_current_buf()
-        local table_block, picture
+        local table_block, picture, callout
         local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
         for _, b in ipairs(md.blocks[buf]) do
           if not table_block and lines[b.first]:match('^|') then table_block = b end
+          if not callout and lines[b.first]:match('^> %[!') then callout = b end
           if not picture and lines[b.first]:match('^```mermaid') then
             for l = b.first + 1, b.last - 1 do if lines[l] == '' then picture = b end end
           end
         end
         return vim.inspect({ table_first = table_block and table_block.first, table_last = table_block and table_block.last,
-          picture_first = picture and picture.first, picture_last = picture and picture.last })
+          picture_first = picture and picture.first, picture_last = picture and picture.last,
+          callout_first = callout and callout.first, callout_last = callout and callout.last })
         """)?.stringValue ?? "nil"
         var numbers: [String: Int] = [:]
         for match in blocks.matches(of: /(\w+) = (\d+)/) {
@@ -3648,15 +3682,37 @@ struct TrimCheck {
         guard second > pictureLast || first > pictureLast else {
             fail("} did not go past the picture: \(first), then \(second)")
         }
-        await keys("ge")
-        // The window follows the place it stands in (with the code beside it gone, the place is the whole width).
-        _ =
-            await lua(
-                "local w = require('trim.walk').win; if w and vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end"
-            )
-        await waitAsync("the walkthrough as wide as the editor") {
-            (wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0) > 70
+        // A click on a drawn block (its rows are virtual rows under the line before it) goes into it, to edit, and is
+        // not the
+        // start of a selection.
+        guard let calloutFirst = number("callout_first"), let calloutLast = number("callout_last")
+        else { fail("no callout to click on: \(blocks)") }
+        await keys("<Esc>")
+        for (name, first, last, below) in [
+            ("a table", tableFirst, tableLast, 0), ("a callout", calloutFirst, calloutLast, 0),
+            ("a picture", pictureFirst, pictureLast, 3),
+        ] {
+            _ = await lua("vim.api.nvim_win_set_cursor(0, { \(first - 1), 0 }); vim.cmd('normal! 0')")
+            await waitAsync("what is shown at \(name)") {
+                let row = Double(wheelEditor.screen.cursorRow)
+                return row >= wheelEditor.viewportTop && row < wheelEditor.viewportTop + Double(slot.height) - 6
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            let under = await lua("return vim.fn.screenpos(0, \(first - 1), 1).row")?.integerValue.map(Int.init) ?? 0
+            guard under > 0 else { fail("no row for the line before \(name)") }
+            mouse(.leftMouseDown, row: under + below, col: 8)
+            mouse(.leftMouseDragged, row: under + below, col: 9)
+            mouse(.leftMouseUp, row: under + below, col: 9)
+            await waitAsync("a click on \(name) going into it") {
+                let at = await line()
+                return at >= first && at <= last
+            }
+            guard await nvimView().hasSuffix(" n")
+            else { await fail("a click on \(name) started a selection: \(nvimView())") }
+            await keys("<Esc>")
         }
+        await keys("ge")
+        // The window follows the place it stands in.
         let width = wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0
         let size = shell.window.contentView?.frame.size ?? NSSize(width: 1100, height: 760)
         shell.window.setContentSize(NSSize(width: size.width - 300, height: size.height))

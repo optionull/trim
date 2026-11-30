@@ -81,13 +81,13 @@ are drawn again when it is resized.
 | `<CR>` on `@run` | Run the command in the Run pane. Nothing runs by itself. |
 | `x` on a checklist item | Tick or untick it (it is text in the buffer; save to keep it). |
 | `j`, `k`, `{`, `}` | A table, a callout or a picture is one step: `j` goes past it, and `{` `}` do not stop inside one. |
-| `ge`, `gE` | Into the next or previous block, to edit its source. |
+| `ge`, `gE`, or a click on it | Into the next or previous block, or the one clicked, to edit its source (a table, a callout, a diagram). `j` takes you out again. |
 | `<C-d>` `<C-u>` `<C-f>` `<C-b>` `<C-e>` `<C-y>` `H` `M` `L` `zt` `zz` `zb` | The screen keys, on what is shown. |
 
 A walkthrough is shown whole, in a window of its own as tall as its text, and Trim scrolls what is shown by the pixel; nvim never
 scrolls it. So scrolling does not move the cursor (it can be off the screen), nothing under it is revealed, and the text does
-not jump by the line. A key that moves the cursor off the screen brings what is shown back to it. A swipe goes up and down or
-sideways, not both, and a click or a drag lands where it is drawn. `:q` leaves the window and shows the walkthrough in nvim's
+not jump by the line. A key that moves the cursor off the screen brings what is shown back to it. A walkthrough is always wrapped, so there is no
+sideways scrolling, and a click or a drag lands where it is drawn. `:q` leaves the window and shows the walkthrough in nvim's
 own, scrolled by it, until another file comes and goes.
 
 Move the cursor into another step and the code beside it follows. A step an agent writes into the file while it is open

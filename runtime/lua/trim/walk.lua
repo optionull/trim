@@ -217,6 +217,8 @@ function M.open_external(buf)
     for _, name in ipairs({ 'wrap', 'conceallevel', 'concealcursor', 'number', 'relativenumber', 'signcolumn', 'foldcolumn', 'linebreak', 'breakindent' }) do
       pcall(function() vim.wo[win][name] = vim.wo[slot][name] end)
     end
+    -- Always wrapped: nothing in a walkthrough scrolls sideways.
+    vim.wo[win].wrap, vim.wo[win].linebreak, vim.wo[win].breakindent = true, true, true
     pcall(api.nvim_win_set_cursor, win, api.nvim_win_get_cursor(slot))
     M.ext, M.slot, M.shown, fitted = win, slot, buf, -1
     api.nvim_win_set_buf(slot, placeholder_buffer())
@@ -461,6 +463,27 @@ local function enter_block(dir)
   end
 end
 
+--- A click on a drawn block (table, callout, picture): its rows are virtual rows under the line before it, and a click on one goes
+--- into the block, whose source shows to edit. Returns whether it did.
+local function click_block()
+  local pos = vim.fn.getmousepos()
+  if not valid(M.ext) or pos.winid ~= M.ext or pos.line < 2 then return false end
+  local buf = api.nvim_win_get_buf(M.ext)
+  local md = require('trim.mdstyle')
+  -- The rows of a block are drawn under the line before it, and nvim reports a click on them as on the line after the block:
+  -- the block that ends just above that line, clicked below the text of the line before it and above the text of this one.
+  local index = md.block_at(buf, pos.line - 1)
+  local block = index and md.blocks[buf][index]
+  if not block or block.last ~= pos.line - 1 or block.first < 2 then return false end
+  local text = vim.fn.screenpos(M.ext, block.first - 1, 1).row
+  local after = vim.fn.screenpos(M.ext, pos.line, 1).row
+  if text == 0 or after == 0 or pos.winrow <= text or pos.winrow >= after then return false end
+  api.nvim_win_set_cursor(M.ext, { block.first, 0 })
+  return true
+end
+
+local into_block = false
+
 --- Keys and window options of a walkthrough buffer, bound where it is shown.
 local function bind(tell, buf)
   if vim.b[buf].trim_walk_bound then return end
@@ -517,6 +540,33 @@ end
 function M.setup(tell)
   local g = api.nvim_create_augroup('TrimWalk', { clear = true })
   M.tell = tell
+  -- A click on a drawn block goes into it (nvim has put the cursor on the line before it, the click being on rows that belong to
+  -- that line), and the drag and release that follow it are not a selection. Clicks are otherwise nvim's own.
+  local pending = false
+  local function after_click()
+    if not pending then return end
+    pending = false
+    into_block = click_block()
+  end
+  vim.on_key(function(key, typed)
+    local name = vim.fn.keytrans(typed ~= '' and typed or key)
+    if name == '<LeftMouse>' then
+      -- nvim has not moved the cursor yet: it is looked at when it has (or, if the click was where it was, a moment later).
+      pending = true
+      vim.defer_fn(after_click, 25)
+    elseif name == '<LeftDrag>' or name == '<LeftRelease>' then
+      -- Once the click they follow is settled (it may not be, when they come at once), a click that went into a block is not a
+      -- selection.
+      vim.defer_fn(function()
+        after_click()
+        if into_block and vim.fn.mode():sub(1, 1) == 'v' then
+          api.nvim_feedkeys(api.nvim_replace_termcodes('<Esc>', true, false, true), 'n', false)
+        end
+        if name == '<LeftRelease>' then into_block = false end
+      end, 40)
+    end
+  end, api.nvim_create_namespace('trim_walk_mouse'))
+  api.nvim_create_autocmd('CursorMoved', { group = g, callback = function() if pending then vim.schedule(after_click) end end })
   -- A walkthrough is shown whole in a window of its own (see above), and steps aside when another file comes into it.
   api.nvim_create_autocmd('BufWinEnter', {
     group = g, pattern = '*.walk.md', callback = function(event) vim.schedule(function() M.open_external(event.buf) end) end,

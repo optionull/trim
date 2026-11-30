@@ -707,26 +707,19 @@ package final class EditorView: NSView {
 
     override package func scrollWheel(with event: NSEvent) {
         if screen.externalGrid != nil, externalRange != nil {
-            // Scrolling up and down is Trim's: the shown part moves by the finger, in pixels, and nvim is not asked. A
-            // gesture
-            // has one axis; going sideways is a wheel step to nvim, for a window that does not wrap.
+            // Scrolling is Trim's: the shown part moves by the finger, in pixels, and nvim is not asked. A walkthrough
+            // is always
+            // wrapped, so there is no sideways: a gesture's drift (or a swipe across) does nothing.
             if event.phase == .began || event.phase == .mayBegin { scroll.reset() }
-            var (deltaX, deltaY) = (event.scrollingDeltaX, event.scrollingDeltaY)
-            if event.hasPreciseScrollingDeltas { (deltaX, deltaY) = scroll.locked(deltaX: deltaX, deltaY: deltaY) }
+            var deltaY = event.scrollingDeltaY
+            if event
+                .hasPreciseScrollingDeltas
+            {
+                deltaY = scroll.locked(deltaX: event.scrollingDeltaX, deltaY: deltaY).deltaY
+            }
             if deltaY != 0 {
                 scrollExternal(by: event.hasPreciseScrollingDeltas
                     ? -Double(deltaY / metrics.height) : -Double(deltaY) * Double(max(wheelLinesPerStep, 1)))
-            }
-            let steps = scroll.steps(deltaX: deltaX, deltaY: 0, precise: event.hasPreciseScrollingDeltas)
-            if !steps.isEmpty {
-                let (grid, row, col) = cell(event)
-                for step in steps {
-                    channel.send(.mouse(
-                        button: "wheel", action: step, modifiers: Mouse.modifiers(event.modifierFlags), grid: grid,
-                        row: row,
-                        col: col
-                    ))
-                }
             }
             return
         }
