@@ -59,6 +59,12 @@ public final class AnimatedDiagram: @unchecked Sendable {
 
     public var isAnimated: Bool { duration > 0 }
 
+    /// How many elements the last frame drew: what is not shown at the time is not drawn.
+    var lastFrameElements: Int { painter.drawnElements }
+
+    /// How many elements the diagram has (what a frame would draw if nothing were hidden).
+    var totalElements: Int { painter.elementCount }
+
     public init(svg: String, monoFont: String? = nil) throws {
         let document: SVGDocument
         do { document = try SVGDocument(svg) } catch { throw SVGRender.Failure(description: "\(error)") }
@@ -135,6 +141,13 @@ private final class SVGPainter {
     /// The CSS animations of the SVG, when it has any, and how far along they are in the frame being drawn.
     let animations: SVGAnimations?
     var time = 0.0
+    /// How many elements the last frame drew (the rest were not shown at that time).
+    private(set) var drawnElements = 0
+
+    var elementCount: Int {
+        func count(_ element: SVGElement) -> Int { 1 + element.children.reduce(0) { $0 + count($1) } }
+        return count(document.root)
+    }
 
     init(document: SVGDocument, monoFont: String?) {
         self.document = document
@@ -152,6 +165,7 @@ private final class SVGPainter {
 
     func render(scale: CGFloat, maxWidth: CGFloat?, time: Double = 0, strip: ScrubStrip? = nil) throws -> DiagramImage {
         self.time = time
+        drawnElements = 0
         regions = []
         regionBounds = []
         depth = 0
@@ -242,6 +256,7 @@ private final class SVGPainter {
         // diagram's
         // regions are measured from.
         if opacity <= 0, !holdsRegion(element) { return }
+        drawnElements += 1
         context.saveGState()
         let savedMatrix = matrix
         if let t = animated?.transform ?? element.attributes["transform"].map(Self.transform) {

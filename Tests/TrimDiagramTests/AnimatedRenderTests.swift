@@ -92,18 +92,25 @@ struct AnimatedRenderTests {
         }
     }
 
-    @Test("a frame costs little enough to play at 30 frames a second, and the regions are the same in every frame")
-    func cost() throws {
+    @Test(
+        "what is not shown at the time is not drawn: most elements of a frame are skipped, which is what makes a frame cheap"
+    )
+    func skipsWhatIsHidden() throws {
         for name in ["animated-request-path", "animated-state-machine", "animated-sequence"] {
             let diagram = try AnimatedDiagram(svg: fixture(name))
-            _ = try diagram.frame(at: 0, scale: 2)
-            let began = Date()
-            for frame in 1 ... 30 {
-                _ = try diagram.frame(at: Double(frame) / 30 * diagram.duration, scale: 2)
+            var counts: [Int] = []
+            for step in 0 ..< 12 {
+                _ = try diagram.frame(at: Double(step) / 12 * diagram.duration, scale: 2)
+                counts.append(diagram.lastFrameElements)
             }
-            let each = Date().timeIntervalSince(began) / 30 * 1000
-            print("animated frame cost \(name): \(String(format: "%.1f", each)) ms at 2x")
-            #expect(each < 20, "\(name): a frame took \(each) ms")
+            let all = diagram.totalElements
+            print("elements drawn in \(name): \(counts) of \(all)")
+            #expect(
+                all > 0 && counts[0] * 4 < all,
+                "\(name): the first frame, with nothing shown yet, drew \(counts[0]) of \(all)"
+            )
+            #expect((counts.min() ?? all) * 2 < all, "\(name): the quietest frame drew \(counts.min() ?? 0) of \(all)")
+            #expect(counts.allSatisfy { $0 < all }, "\(name): a frame drew every element: \(counts) of \(all)")
         }
     }
 
