@@ -14,7 +14,7 @@ private func isRed(_ image: DiagramImage, x: Double, y: Double) -> Bool {
     let px = min(max(Int(x * Double(image.scale)), 0), image.pixelWidth - 1)
     let py = min(max(Int(y * Double(image.scale)), 0), image.pixelHeight - 1)
     let offset = py * image.bytesPerRow + px * 4
-    let (b, r, a): (UInt8, UInt8, UInt8) = image.pixels.withUnsafeBytes { ($0[offset], $0[offset + 2], $0[offset + 3]) }
+    let (b, r, a) = (image.pixels[offset], image.pixels[offset + 2], image.pixels[offset + 3])
     return a > 150 && Int(r) > 180 && Int(b) < 90
 }
 

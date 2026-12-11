@@ -13,7 +13,12 @@ private func pixel(_ image: DiagramImage, x: Double, y: Double) -> (a: Int, r: I
     let px = min(max(Int(x * Double(image.scale)), 0), image.pixelWidth - 1)
     let py = min(max(Int(y * Double(image.scale)), 0), image.pixelHeight - 1)
     let offset = py * image.bytesPerRow + px * 4
-    let (b, g, r, a) = image.pixels.withUnsafeBytes { ($0[offset], $0[offset + 1], $0[offset + 2], $0[offset + 3]) }
+    let (b, g, r, a) = (
+        image.pixels[offset],
+        image.pixels[offset + 1],
+        image.pixels[offset + 2],
+        image.pixels[offset + 3]
+    )
     guard a > 0 else { return (0, 0, 0, 0) }
     func straight(_ c: UInt8) -> Int { min(255, Int((Double(c) * 255 / Double(a)).rounded())) }
     return (Int(a), straight(r), straight(g), straight(b))

@@ -29,10 +29,7 @@ jobs:
       # the backstop, well under the job's limit.
       - name: Test
         timeout-minutes: 10
-        run: |
-          swift --version
-          swift build --build-tests -v 2>&1 | tail -120
-          exit ${PIPESTATUS[0]}
+        run: mise run test
 
       - name: Release build
         run: mise run bundle
