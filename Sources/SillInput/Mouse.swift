@@ -50,5 +50,39 @@ public struct ScrollAccumulator {
     public mutating func reset() {
         vertical = 0
         horizontal = 0
+        travelX = 0
+        travelY = 0
+        axis = nil
+    }
+
+    // MARK: Axis lock
+
+    /// Which way a gesture goes. A finger moving up and down drifts sideways a little, and every column of that drift
+    /// would
+    /// scroll the text sideways: the first points of a gesture decide its axis, and the other one is ignored until it
+    /// ends.
+    public enum Axis: Equatable, Sendable { case vertical, horizontal }
+
+    /// How far a gesture goes, in points, before its axis is decided.
+    public static let decision: CGFloat = 8
+    public private(set) var axis: Axis?
+    private var travelX: CGFloat = 0
+    private var travelY: CGFloat = 0
+
+    /// A precise move with the axis of its gesture applied: the deltas along the other axis are dropped. Until the axis
+    /// is
+    /// decided, a move is vertical only (a small drift is not a sideways scroll), and a gesture that turns out to go
+    /// sideways starts to scroll from then on.
+    public mutating func locked(deltaX: CGFloat, deltaY: CGFloat) -> (deltaX: CGFloat, deltaY: CGFloat) {
+        if axis == nil {
+            travelX += abs(deltaX)
+            travelY += abs(deltaY)
+            if max(travelX, travelY) >= Self.decision { axis = travelY >= travelX ? .vertical : .horizontal }
+        }
+        switch axis {
+        case .vertical?: return (0, deltaY)
+        case .horizontal?: return (deltaX, 0)
+        case nil: return (0, deltaY)
+        }
     }
 }

@@ -3,6 +3,7 @@ import SillCore
 import SillInput
 import SillNvim
 import SillRender
+import TrimDiagram
 
 /// Shows nvim's grids where multigrid places them, and sends nvim keys and mouse clicks.
 ///
@@ -60,8 +61,115 @@ package final class EditorView: NSView {
 
     package func show(_ screen: Screen) {
         startScrolls(from: self.screen, to: screen)
-        self.screen = screen
+        let before = (self.screen.cursorGrid, self.screen.cursorRow)
+        var incoming = screen
+        incoming.externalSlotWin = externalSlotWin
+        self.screen = incoming
+        if incoming.externalGrid != nil {
+            clampExternal()
+            followExternalCursor(moved: before != (incoming.cursorGrid, incoming.cursorRow))
+        } else {
+            externalTop = 0
+        }
         submit()
+    }
+
+    /// The window (nvim's handle) a document shown whole stands in for, told by the runtime.
+    private var externalSlotWin: Int?
+
+    package func setExternalSlot(_ win: Int) {
+        externalSlotWin = win > 0 ? win : nil
+        screen.externalSlotWin = externalSlotWin
+        submit()
+    }
+
+    // MARK: A document shown whole
+
+    /// How many rows down the part of a tall window (a walkthrough, drawn whole in a window of its own) that is shown
+    /// starts,
+    /// not whole. It is Trim's: nvim never scrolls such a window, so the cursor is where it is whatever is shown.
+    private var externalTop = 0.0
+    /// When a key was last pressed and when what is shown was last moved on purpose: the cursor brings what is shown to
+    /// it only
+    /// for a key pressed after the last scroll (a screen update that is late with the cursor of an earlier key must not
+    /// undo it).
+    private var lastKeyAt = 0.0
+    private var lastScrollAt = 0.0
+    package var viewportTop: Double { externalTop }
+
+    /// The rows an external window's grid has past what is shown.
+    private var externalRange: ClosedRange<Double>? {
+        guard let grid = screen.externalGrid, let buffer = screen.grids[grid], let placement = screen.placements[grid]
+        else { return nil }
+        return 0 ... max(Double(buffer.rows - placement.height), 0)
+    }
+
+    /// Moves what is shown by `rows`, held to the document.
+    private func scrollExternal(by rows: Double) {
+        guard let range = externalRange else { return }
+        externalTop = min(max(externalTop + rows, range.lowerBound), range.upperBound)
+        lastScrollAt = CACurrentMediaTime()
+        submit()
+    }
+
+    private func clampExternal() {
+        guard let range = externalRange else { return }
+        externalTop = min(max(externalTop, range.lowerBound), range.upperBound)
+    }
+
+    /// The keys that scroll, or work from the top, middle or bottom of what is shown, for a window that is shown whole:
+    /// `name`
+    /// is the key as nvim writes it, `count` how many. The cursor goes to where the key says, or what is shown comes to
+    /// it.
+    package func viewKey(_ spec: String) {
+        guard let grid = screen.externalGrid, let placement = screen.placements[grid],
+              externalRange != nil else { return }
+        let parts = spec.split(separator: ":")
+        guard let name = parts.first.map(String.init) else { return }
+        let count = max(Double(parts.last.flatMap { Int($0) } ?? 1), 1)
+        let height = Double(placement.height)
+        let row = Double(screen.cursorRow)
+        let half = max((height / 2).rounded(.down), 1), page = max(height - 2, 1)
+        func goto(_ target: Double, after: Bool = false) {
+            let channel = channel
+            Task {
+                _ = try? await channel.lua(
+                    "require('trim.walk').goto_row(...)", args: [.int(Int64(max(target, 0))), .bool(after)]
+                )
+            }
+        }
+        switch name {
+        case "<C-D>": scrollExternal(by: half * count); goto(row + half * count, after: true)
+        case "<C-U>": scrollExternal(by: -half * count); goto(row - half * count, after: true)
+        case "<C-F>": scrollExternal(by: page * count); goto(row + page * count, after: true)
+        case "<C-B>": scrollExternal(by: -page * count); goto(row - page * count, after: true)
+        case "<C-E>": scrollExternal(by: count)
+        case "<C-Y>": scrollExternal(by: -count)
+        case "H": goto(externalTop.rounded(.up), after: true)
+        case "M": goto(externalTop + (height / 2).rounded(.down))
+        case "L": goto(externalTop + height - 1)
+        case "zt", "z<CR>": externalTop = row; clampExternal(); lastScrollAt = CACurrentMediaTime()
+        case "zz",
+             "z.": externalTop = row - (height / 2).rounded(.down); clampExternal(); lastScrollAt = CACurrentMediaTime()
+        case "zb", "z-": externalTop = row - height + 1; clampExternal(); lastScrollAt = CACurrentMediaTime()
+        default: break
+        }
+        submit()
+    }
+
+    /// When the cursor has moved (a key) to a row that is not shown, what is shown goes to it, with a few rows of room.
+    private func followExternalCursor(moved: Bool) {
+        // Not for the cursor's own move that a scroll key asked for, nor a late update from before the scroll.
+        let settled = CACurrentMediaTime() - lastScrollAt > 0.3 || lastKeyAt > lastScrollAt
+        guard moved, settled, let grid = screen.externalGrid, screen.cursorGrid == grid,
+              let placement = screen.placements[grid], let range = externalRange else { return }
+        let row = Double(screen.cursorRow), height = Double(placement.height)
+        let room = min(4.0, height / 4)
+        if row < externalTop + room {
+            externalTop = min(max(row - room, range.lowerBound), range.upperBound)
+        } else if row > externalTop + height - room - 1 {
+            externalTop = min(max(row - height + room + 1, range.lowerBound), range.upperBound)
+        }
     }
 
     // MARK: Smooth scrolling
@@ -86,6 +194,8 @@ package final class EditorView: NSView {
     /// The window a gesture scrolls, and how many lines nvim has reported scrolling it since the gesture began.
     private var pixelGrid: Int?
     private var pixelReported = 0
+    /// The rows nvim's last scroll in this gesture moved: a line with a card under it is many.
+    private var pixelLastStep = 1
     private var pixelSettle: DispatchWorkItem?
     /// How long after the last scroll event the text is let settle where nvim is.
     package static let pixelSettleDelay: TimeInterval = 0.09
@@ -111,6 +221,8 @@ package final class EditorView: NSView {
                 // A gesture is scrolling this window: the slide is held by the finger, from the rows before this
                 // scroll.
                 pixelReported += scroll.lines
+                pixel.acknowledge()
+                pixelLastStep = max(1, abs(scroll.lines))
                 if let previous = old.grids[grid], abs(scroll.lines) < placement.height,
                    previous.rows == placement.height
                 {
@@ -209,9 +321,13 @@ package final class EditorView: NSView {
             self.displayLink(target: target, selector: selector)
         }
         rendererScale = scale
+        if let loop { diagramPlayer.attach(renderer: renderer, loop: loop) }
         updateDrawableSize()
         submit()
     }
+
+    /// Plays the diagrams that move (Mermaider.Animate's) while they are on screen; its transport is what keys drive.
+    package let diagramPlayer = DiagramPlayer()
 
     private var rendererScale: CGFloat = 0
 
@@ -249,6 +365,11 @@ package final class EditorView: NSView {
         var frame = Frame(screen: screen, covered: coveredGrids, cursor: cursor)
         frame.windowsCover = windowsCover
         frame.scrolls = currentScrolls()
+        if let grid = screen.externalGrid, externalRange != nil {
+            frame.viewports[grid] = Float(externalTop)
+            // The window it stands in for (empty) is not drawn under it.
+            if let host = screen.externalHostGrid { frame.covered.insert(host) }
+        }
         return frame
     }
 
@@ -285,6 +406,7 @@ package final class EditorView: NSView {
 
     override package func keyDown(with event: NSEvent) {
         onKey?()
+        lastKeyAt = CACurrentMediaTime()
         if markedText.isEmpty, keyInterceptor?(event) == true { return }
         // While composing, every key is the input method's: Backspace shortens, Return commits, Escape cancels.
         if !markedText.isEmpty {
@@ -361,11 +483,74 @@ package final class EditorView: NSView {
     override package func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         onFocus?()
+        if scrubPress(at: convert(event.locationInWindow, from: nil)) { return }
         mouse(event, button: "left", action: "press")
     }
 
-    override package func mouseDragged(with event: NSEvent) { mouse(event, button: "left", action: "drag") }
-    override package func mouseUp(with event: NSEvent) { mouse(event, button: "left", action: "release") }
+    override package func mouseDragged(with event: NSEvent) {
+        if scrubbing != nil { return scrubDrag(to: convert(event.locationInWindow, from: nil)) }
+        mouse(event, button: "left", action: "drag")
+    }
+
+    override package func mouseUp(with event: NSEvent) {
+        if scrubbing != nil { return scrubRelease() }
+        mouse(event, button: "left", action: "release")
+    }
+
+    // MARK: Scrubbing a diagram that moves
+
+    /// A drag on the bar under a diagram: which diagram, and where its picture's left edge is on the screen.
+    private var scrubbing: (id: Int, left: Double, width: Double)?
+
+    /// The strip under a diagram that moves, when `point` is over it: the diagram, where its picture starts and how
+    /// wide it is.
+    private func scrubTarget(at point: CGPoint) -> (id: Int, left: Double, width: Double, x: Double)? {
+        let hit = hitPoint(point)
+        guard let buffer = screen.grids[hit.grid], hit.row >= 0, hit.row < buffer.rows else { return nil }
+        let origin = Double(screen.placements[hit.grid]?.col ?? 0)
+        for column in 0 ..< buffer.cols {
+            guard let (id, slice) = DiagramStore.decode(buffer[hit.row, column].text),
+                  let entry = DiagramStore.shared.entry(id), entry.playback != nil, entry.image.scrubHeight > 0
+            else { continue }
+            // The picture is drawn at its size in points from the cell that names it; a row is one slice of it.
+            let y = (Double(slice) + hit.fraction) * Double(metrics.height)
+            guard y >= Double(entry.image.size.height - entry.image.scrubHeight) else { return nil }
+            let left = (origin + Double(column)) * Double(metrics.width)
+            return (id, left, Double(entry.image.size.width), Double(point.x) - left)
+        }
+        return nil
+    }
+
+    /// A press at `point`: on the strip it toggles play (the mark) or begins a scrub (the track), and nvim does not see
+    /// it.
+    package func scrubPress(at point: CGPoint) -> Bool {
+        guard let target = scrubTarget(at: point), let hit = ScrubStrip.hit(x: target.x, width: target.width) else {
+            return false
+        }
+        switch hit {
+        case .toggle:
+            diagramPlayer.toggle()
+        case let .seek(fraction):
+            scrubbing = (target.id, target.left, target.width)
+            diagramPlayer.beginScrub()
+            diagramPlayer.scrub(id: target.id, to: fraction)
+        }
+        return true
+    }
+
+    package func scrubDrag(to point: CGPoint) {
+        guard let scrubbing else { return }
+        diagramPlayer.scrub(
+            id: scrubbing.id, to: ScrubStrip.fraction(x: Double(point.x) - scrubbing.left, width: scrubbing.width)
+        )
+    }
+
+    package func scrubRelease() {
+        guard scrubbing != nil else { return }
+        scrubbing = nil
+        diagramPlayer.endScrub()
+    }
+
     /// The right-click menu, made by the app (it knows the folder and runs commands in a terminal).
     package var contextMenu: (() -> NSMenu)?
 
@@ -470,13 +655,22 @@ package final class EditorView: NSView {
     }
 
     /// The move of a precise scroll of `deltaY` points (positive: towards earlier lines) over the cell given.
-    package func pixelScroll(deltaX: CGFloat, deltaY: CGFloat, grid: Int, row: Int, col: Int, modifiers: String) {
+    package func pixelScroll(
+        deltaX rawX: CGFloat,
+        deltaY rawY: CGFloat,
+        grid: Int,
+        row: Int,
+        col: Int,
+        modifiers: String
+    ) {
+        let (deltaX, deltaY) = scroll.locked(deltaX: rawX, deltaY: rawY)
         if pixelSettle == nil || pixelGrid != grid {
             pixel.reset()
             pixelReported = 0
+            pixelLastStep = 1
             pixelGrid = grid
         }
-        let asked = pixel.move(by: -Double(deltaY / metrics.height), reported: pixelReported)
+        let asked = pixel.move(by: -Double(deltaY / metrics.height), reported: pixelReported, lastStep: pixelLastStep)
         for _ in 0 ..< abs(asked) {
             channel.send(.mouse(
                 button: "wheel", action: asked > 0 ? "down" : "up", modifiers: modifiers, grid: grid, row: row, col: col
@@ -507,18 +701,37 @@ package final class EditorView: NSView {
         pixelGrid = nil
         pixel.reset()
         pixelReported = 0
+        pixelLastStep = 1
         submit()
     }
 
     override package func scrollWheel(with event: NSEvent) {
+        if screen.externalGrid != nil, externalRange != nil {
+            // Scrolling is Trim's: the shown part moves by the finger, in pixels, and nvim is not asked. A walkthrough
+            // is always
+            // wrapped, so there is no sideways: a gesture's drift (or a swipe across) does nothing.
+            if event.phase == .began || event.phase == .mayBegin { scroll.reset() }
+            var deltaY = event.scrollingDeltaY
+            if event
+                .hasPreciseScrollingDeltas
+            {
+                deltaY = scroll.locked(deltaX: event.scrollingDeltaX, deltaY: deltaY).deltaY
+            }
+            if deltaY != 0 {
+                scrollExternal(by: event.hasPreciseScrollingDeltas
+                    ? -Double(deltaY / metrics.height) : -Double(deltaY) * Double(max(wheelLinesPerStep, 1)))
+            }
+            return
+        }
+        if event.phase == .began || event.phase == .mayBegin { scroll.reset() }
         if pixelScrolling, smoothScrolling, event.hasPreciseScrollingDeltas {
             pixelScroll(event)
             return
         }
         if event.phase == .began { scroll.reset() }
-        let steps = scroll.steps(
-            deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas
-        )
+        var (deltaX, deltaY) = (event.scrollingDeltaX, event.scrollingDeltaY)
+        if event.hasPreciseScrollingDeltas { (deltaX, deltaY) = scroll.locked(deltaX: deltaX, deltaY: deltaY) }
+        let steps = scroll.steps(deltaX: deltaX, deltaY: deltaY, precise: event.hasPreciseScrollingDeltas)
         guard !steps.isEmpty else { return }
         let (grid, row, col) = cell(event)
         // A notch of a mouse wheel is `wheelLinesPerStep` lines (a trackpad's steps are the lines it moved).
@@ -546,14 +759,69 @@ package final class EditorView: NSView {
         return resigned
     }
 
+    /// The grid, row and column under a point, and how far down its row the point is (0 ..< 1). A window shown whole
+    /// answers with
+    /// the row of the document that is under the point, which is not the row of the screen.
+    private func hitPoint(_ point: CGPoint) -> (grid: Int, row: Int, col: Int, fraction: Double) {
+        let screenRow = Double(point.y / metrics.height)
+        if let grid = screen.externalGrid, let placement = screen.placements[grid], !placement.hidden {
+            let row = Int(floor(screenRow)), col = Int(floor(point.x / metrics.width))
+            if row >= placement.row, row < placement.row + placement.height, col >= placement.col,
+               col < placement.col + placement.width
+            {
+                let document = screenRow - Double(placement.row) + externalTop
+                let target = max(Int(floor(document)), 0)
+                return (
+                    grid, target, screen.gridColumn(grid: grid, row: target, screenColumn: col - placement.col),
+                    document - floor(document)
+                )
+            }
+        }
+        let hit = screen.hit(row: Int(floor(screenRow)), col: Int(floor(point.x / metrics.width)))
+        return (hit.grid, hit.row, hit.col, screenRow - floor(screenRow))
+    }
+
     /// The grid and cell under the pointer.
     private func cell(_ event: NSEvent) -> (grid: Int, row: Int, col: Int) {
-        let point = convert(event.locationInWindow, from: nil)
-        return screen.hit(row: Int(point.y / metrics.height), col: Int(point.x / metrics.width))
+        let hit = hitPoint(convert(event.locationInWindow, from: nil))
+        return (hit.grid, hit.row, hit.col)
+    }
+
+    /// A press that began on a window shown whole: its drags and release follow it, held to the document, and past its
+    /// edges
+    /// they scroll it.
+    private var pressedExternal = false
+
+    private func externalTarget(_ point: CGPoint) -> (grid: Int, row: Int, col: Int)? {
+        guard let grid = screen.externalGrid, let placement = screen.placements[grid], let buffer = screen.grids[grid]
+        else { return nil }
+        let document = Double(point.y / metrics.height) - Double(placement.row) + externalTop
+        let row = min(max(Int(floor(document)), 0), buffer.rows - 1)
+        let col = min(max(Int(floor(point.x / metrics.width)) - placement.col, 0), max(buffer.cols - 1, 0))
+        return (grid, row, screen.gridColumn(grid: grid, row: row, screenColumn: col))
     }
 
     private func mouse(_ event: NSEvent, button: String, action: String) {
         let point = convert(event.locationInWindow, from: nil)
+        if let grid = screen.externalGrid {
+            if action == "press" { pressedExternal = hitPoint(point).grid == grid }
+            if pressedExternal, let target = externalTarget(point), let placement = screen.placements[grid] {
+                if action == "drag" {
+                    // Past the top or bottom of what is shown, the drag scrolls it.
+                    let top = Double(placement.row) * Double(metrics.height)
+                    let bottom = top + Double(placement.height) * Double(metrics.height)
+                    let over = point
+                        .y < top ? Double(point.y) - top : (Double(point.y) > bottom ? Double(point.y) - bottom : 0)
+                    if over != 0 { scrollExternal(by: min(max(over / Double(metrics.height), -3), 3) * 0.5) }
+                }
+                if action == "release" { pressedExternal = false }
+                channel.send(.mouse(
+                    button: button, action: action, modifiers: Mouse.modifiers(event.modifierFlags), grid: target.grid,
+                    row: target.row, col: target.col
+                ))
+                return
+            }
+        }
         let row = Int(floor(point.y / metrics.height)), col = Int(floor(point.x / metrics.width))
         let target: (grid: Int, row: Int, col: Int)
         if action == "press" {

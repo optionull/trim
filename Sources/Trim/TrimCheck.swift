@@ -5,9 +5,11 @@ import SillAgent
 import SillCore
 import SillEditor
 import SillRender
+import TrimDiagram
 import TrimModes
 import TrimRun
 import TrimTree
+import TrimWalk
 import TrimWorkspaces
 
 /// The frame's check (`TRIM_CHECK=1`, nvim without the person's config): what is typed reaches nvim and comes
@@ -29,7 +31,15 @@ struct TrimCheck {
     }
 
     private func fail(_ text: String) -> Never {
-        print("trim check: FAILED: " + text)
+        // Steps depend on the window's size: a tiling window manager that put it in a slot makes them fail in ways that
+        // look like
+        // bugs (a card wraps, a diagram has no room), so a failure says when the window is not the size the check gave
+        // it.
+        var note = ""
+        if let frame = shell.window?.frame, abs(frame.width - 1100) > 2 || abs(frame.height - 760) > 2 {
+            note = " (the window is \(Int(frame.width)) x \(Int(frame.height)), not 1100 x 760: a tiling window manager resized it)"
+        }
+        print("trim check: FAILED: " + text + note)
         fflush(stdout)
         exit(1)
     }
@@ -125,6 +135,7 @@ struct TrimCheck {
         await group("settings") { await settingsSteps() }
         await group("windows") { await windowSteps() }
         await group("switcher") { await switcherSteps() }
+        await group("walk") { await walkSteps() }
         await group("docshots") { await docShotsSteps() }
         await group("lspshots") { await lspShotsSteps() }
         if let path = ProcessInfo.processInfo.environment["SILL_CHECK_SHOT"] {
@@ -1981,7 +1992,7 @@ struct TrimCheck {
         step("and when it is over everything is as it was, the pane too")
     }
 
-    /// Links into the app: `frame://open?path=…&line=…&column=…` and a file handed over open the file at its place, in
+    /// Links into the app: `trim://open?path=…&line=…&column=…` and a file handed over open the file at its place, in
     /// the
     /// window that is on its folder.
     private func linkSteps() async {
@@ -1993,7 +2004,7 @@ struct TrimCheck {
         defer { try? FileManager.default.removeItem(atPath: folder) }
         let a = RealPath.of(folder) + "/a.txt", b = RealPath.of(folder) + "/b.txt"
         let windows = app.controllers.count
-        guard let link = URL(string: "frame://open?path=\(a)&line=2&column=5"), app.handle(link)
+        guard let link = URL(string: "trim://open?path=\(a)&line=2&column=5"), app.handle(link)
         else { fail("the link was not handled") }
         await waitAsync("the link to open the file at its place") {
             let name = await (try? channel.lua("return vim.api.nvim_buf_get_name(0)"))?.stringValue
@@ -2002,12 +2013,12 @@ struct TrimCheck {
             return name == a && at == [2, 4]
         }
         guard app.controllers.count == windows else { fail("a link opened a window although one is on the folder") }
-        step("a frame:// link opens the file at its line and column, in the window that is on its folder")
+        step("a trim:// link opens the file at its line and column, in the window that is on its folder")
         guard app.handle(URL(fileURLWithPath: b)) else { fail("a file handed over was not handled") }
         await waitAsync("a file handed over to open") {
             await (try? channel.lua("return vim.api.nvim_buf_get_name(0)"))?.stringValue == b
         }
-        guard !app.handle(URL(string: "frame://nothing")!) else { fail("a link that asks nothing was taken") }
+        guard !app.handle(URL(string: "trim://nothing")!) else { fail("a link that asks nothing was taken") }
         step("a file handed to the app opens, and a link that asks nothing is left")
     }
 
@@ -3010,6 +3021,8 @@ struct TrimCheck {
         guard await top() == 1 else { await fail("a ten line file was scrolled up to line \(top())") }
         _ = await lua("vim.cmd('edit ' .. vim.fn.fnameescape('\(file)'))")
         _ = await lua("vim.cmd('normal! G')")
+        // (What an autocmd of the new buffer scheduled is done before the wheel begins.)
+        try? await Task.sleep(for: .milliseconds(300))
         for _ in 0 ..< 20 {
             move(1)
             try? await Task.sleep(for: .milliseconds(16))
@@ -3018,7 +3031,14 @@ struct TrimCheck {
         await wait("the text to settle at the end of a long file") { _ = editor.currentFrame; return !editor.isSliding }
         let rows = await lua("return vim.api.nvim_win_get_height(0)")?.integerValue.map(Int.init) ?? 0
         guard await top() == 400 - rows + 3
-        else { await fail("the last line of 400 should sit two rows off the bottom of \(rows): top \(top())") }
+        else {
+            let more =
+                await lua(
+                    "local w = {}; for _, x in ipairs(vim.api.nvim_list_wins()) do w[#w + 1] = x .. ':' .. vim.api.nvim_win_get_height(x) .. (vim.api.nvim_win_get_config(x).external and 'e' or '') end; return table.concat(w, ' ') .. ' so=' .. vim.o.scrolloff .. ' cur=' .. vim.api.nvim_get_current_win() .. ' buf=' .. vim.fn.expand('%:t') .. ' bot=' .. vim.fn.line('w$') .. ' ext=' .. tostring(require('trim.walk').ext)"
+                )?
+                .stringValue ?? "?"
+            await fail("the last line of 400 should sit two rows off the bottom of \(rows): top \(top()) [\(more)]")
+        }
         step("past the end the last line stays near the bottom of the window")
         _ = await lua("vim.cmd('normal! gg')")
         await wait("the text to be back at the top") { _ = editor.currentFrame; return !editor.isSliding }
@@ -3089,6 +3109,636 @@ struct TrimCheck {
         try? "".write(toFile: saved, atomically: true, encoding: .utf8)
         shell.apply()
         await wait("the font back") { EditorFont.metrics.regular.familyName == beforeFamily }
+    }
+
+    /// Walkthroughs: a file an agent writes opens as a tab like any other, drawn in the editor (steps, the code each
+    /// anchor
+    /// points at under its line, checklists), moved with nvim's keys, with the code of the step beside it, and a change
+    /// in
+    /// the code shows at once.
+    private func runGit(_ folder: String, _ arguments: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["git", "-C", folder] + arguments
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try? process.run()
+        process.waitUntilExit()
+    }
+
+    private func walkSteps() async {
+        let base = RealPath.of(NSTemporaryDirectory()) + "trim-walk-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        try? FileManager.default.createDirectory(atPath: base + "/src", withIntermediateDirectories: true)
+        let code = "namespace Orders;\n\npublic class Pricing\n{\n    public decimal Total(Order order)\n    {\n        return order.Lines.Sum(l => l.Price);\n    }\n\n    public decimal Tax(decimal amount) => amount * 0.2m;\n}\n"
+        try? code.write(toFile: base + "/src/Pricing.cs", atomically: true, encoding: .utf8)
+        for arguments in [
+            ["init", "-q", "-b", "main"],
+            ["add", "."],
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"],
+        ] {
+            runGit(base, arguments)
+        }
+        let folder = TrimFolder.path(for: base) + "/" + TrimFolder.walkthroughs
+        let file = folder + "/pricing.walk.md"
+        let source = """
+        ---
+        by: claude
+        ---
+        # How a total is made
+
+        Totals are summed per line, tax is separate.
+
+        ## The total
+        The total adds the line prices up.
+        @code Pricing.Total
+
+        ## The tax
+        Tax is a fifth of the amount.
+        @code Pricing.Tax
+        @ask Why is tax not part of the total?
+
+        ## Before you merge
+        - [ ] Tests pass
+        - [ ] Pricing reviewed
+        @run Tests: echo tested
+        """
+        try? source.write(toFile: file, atomically: true, encoding: .utf8)
+        shell.focusEditor()
+        _ = try? await shell.session.channel.lua("vim.cmd('silent! %bwipeout!')")
+        shell.move(to: base)
+        await waitAsync("nvim in the fixture") {
+            await (try? shell.session.channel.lua("return vim.fn.getcwd()"))?.stringValue == base
+        }
+        func lua(_ code: String) async -> MessagePackValue? { try? await shell.session.channel.lua(code) }
+        func keys(_ text: String) async { _ = try? await shell.session.channel.lua(
+            "vim.api.nvim_input(...)",
+            args: [.string(text)]
+        ) }
+        /// All the text drawn by the walkthrough's decorations, header, badges and code cards.
+        func drawn() async -> String {
+            await lua("""
+            local out = {}
+            local marks = {}
+            for _, name in ipairs({ 'trim_walk', 'trim_md' }) do
+              for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace(name), 0, -1, { details = true })) do marks[#marks + 1] = m end
+            end
+            for _, m in ipairs(marks) do
+              if m[4].conceal and m[4].conceal ~= '' then out[#out + 1] = m[4].conceal end
+              for _, key in ipairs({ 'virt_text', 'virt_lines' }) do
+                for _, row in ipairs(m[4][key] or {}) do
+                  local chunks = key == 'virt_lines' and row or { row }
+                  for _, c in ipairs(chunks) do out[#out + 1] = type(c) == 'table' and c[1] or c end
+                  out[#out + 1] = '\\n'
+                end
+              end
+            end
+            return table.concat(out)
+            """)?.stringValue ?? ""
+        }
+        func here() async -> String {
+            await lua(
+                "return vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t') .. ':' .. vim.api.nvim_win_get_cursor(0)[1]"
+            )?
+                .stringValue ?? ""
+        }
+        // Through the link an agent's `trim walk open` makes.
+        guard let link = URL(string: "trim://walkthrough?path=" + file
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!) else { fail("no link") }
+        guard app.handle(link) else { fail("trim://walkthrough was not taken as a link") }
+        await waitAsync("the walkthrough in the editor") { await here().hasPrefix("pricing.walk.md") }
+        await waitAsync("the walkthrough drawn") { await drawn().contains("order.Lines.Sum") }
+        guard await lua("return #vim.fn.getbufinfo({ buflisted = 1 })")?.integerValue ?? 0 >= 1,
+              await lua("return vim.bo.buflisted and vim.bo.filetype")?.stringValue == "markdown"
+        else { fail("the walkthrough is not a listed markdown buffer like a file") }
+        let text = await drawn()
+        guard text.contains("by claude"), text.contains("3 steps"), text.contains("Pricing.cs:5-8"),
+              !text.contains("changed since"),
+              text.contains("amount * 0.2m")
+        else { fail("the walkthrough is not drawn: \(text)") }
+        step(
+            "trim://walkthrough opens it as a tab in the editor, drawn with its header, anchors found by declaration and their code"
+        )
+        guard await lua(
+            "local n = 0; for _, m in ipairs(vim.api.nvim_get_hl(0, { name = 'TrimWalkStep' })) do n = n + 1 end; return vim.api.nvim_get_hl(0, { name = 'TrimWalkStep', link = false }).fg ~= nil"
+        )?
+            .boolValue == true
+        else { fail("the step heading has no colour from the scheme") }
+        // Opened past the front matter, which is hidden; the cursor in it shows all of it.
+        func hiddenFront() async -> Int64 {
+            await lua(
+                "return #vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace('trim_walk_front'), 0, -1, {})"
+            )?.integerValue ?? -1
+        }
+        guard await lua("return vim.api.nvim_win_get_cursor(0)[1]")?.integerValue == 4, await hiddenFront() == 3
+        else { fail("the walkthrough did not open on its title with the front matter hidden") }
+        await keys("gg")
+        await waitAsync("the front matter open under the cursor") { await hiddenFront() == 0 }
+        await keys("4G")
+        await waitAsync("the front matter hidden again") { await hiddenFront() == 3 }
+        step("it opens past the front matter, which is hidden; the cursor in it shows all of it")
+        // nvim's keys: ]] is the next step, and the code of the step opens beside it.
+        await keys("gg]]")
+        await waitAsync("the code of the first step beside the walkthrough") {
+            await lua("""
+            local win = require('trim.walk').win
+            -- The walkthrough is in a window of its own, standing in for one in the layout (empty), and the code is beside it.
+            return #vim.api.nvim_tabpage_list_wins(0) == 3 and win and vim.api.nvim_win_is_valid(win) and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)), ':t') .. ':' .. vim.api.nvim_win_get_cursor(win)[1]
+            """)?.stringValue == "Pricing.cs:5"
+        }
+        guard await here().hasPrefix("pricing.walk.md") else { fail("the keyboard left the walkthrough") }
+        guard await lua(
+            "return #vim.api.nvim_buf_get_extmarks(vim.api.nvim_win_get_buf(require('trim.walk').win), vim.api.nvim_create_namespace('trim_walk_code'), 0, -1, {})"
+        )?
+            .integerValue == 4
+        else { fail("the lines of the anchor are not marked in the code") }
+        step(
+            "]] is nvim's: it goes to the step, and the code opens beside it with its lines marked, the keyboard staying"
+        )
+        await keys("]]")
+        await waitAsync("the second step's code") {
+            await (lua("local w = require('trim.walk').win; return vim.api.nvim_win_get_cursor(w)[1]"))?
+                .integerValue == 10
+        }
+        await keys("<Down><Down>")
+        await keys("[[")
+        await keys("[[")
+        await waitAsync("back at the first step's code") {
+            await (lua("local w = require('trim.walk').win; return vim.api.nvim_win_get_cursor(w)[1]"))?
+                .integerValue == 5
+        }
+        step("moving between steps moves the code beside it")
+        // The checklist is ticked with x, in the buffer.
+        await keys(":/Tests pass<CR>x")
+        await waitAsync("the task ticked") {
+            await (lua("return vim.fn.search('- \\\\[x\\\\] Tests pass', 'nw')"))?.integerValue ?? 0 > 0
+        }
+        await waitAsync("the ticked box drawn") { await drawn().contains("☑") }
+        step("x ticks a checklist item in the buffer, drawn as a box")
+        // Edited like any buffer: a new step typed in appears in the drawn document.
+        await keys("Go<CR>## One more<CR>Added while typing.<CR>@code src/Pricing.cs:3-4<Esc>")
+        await waitAsync("the new anchor drawn") { await drawn().contains("Pricing.cs:3-4") }
+        step("typing in it is editing a buffer: the new step's anchor is drawn at once")
+        // The code moves on after the walkthrough was stamped: the anchor is marked.
+        _ = try? await shell.session.channel.lua("vim.cmd('silent write')")
+        let stamped = Walkthrough.stamping(
+            (try? String(contentsOfFile: file, encoding: .utf8)) ?? "", resolver: AnchorResolver(
+                root: base,
+                folder: folder
+            ), commit: nil, date: "2026-11-24"
+        )
+        try? stamped.write(toFile: file, atomically: true, encoding: .utf8)
+        _ = try? await shell.session.channel.lua("vim.cmd('checktime')")
+        await waitAsync("the stamped walkthrough read") {
+            await lua("return vim.fn.search('@code Pricing.Total #', 'nw')")?.integerValue ?? 0 > 0
+        }
+        try? code.replacingOccurrences(of: "amount * 0.2m", with: "amount * 0.25m").write(
+            toFile: base + "/src/Pricing.cs",
+            atomically: true,
+            encoding: .utf8
+        )
+        _ = try? await shell.session.channel.lua("vim.cmd('doautocmd BufEnter')")
+        await waitAsync("a changed anchor marked") { await drawn().contains("changed since written") }
+        step("an anchor whose code changed since it was stamped is marked, and counted in the header")
+        // A card folds to a peek of its first rows and opens again.
+        await keys("Go@code src/Pricing.cs:1-11<Esc>")
+        await waitAsync("the long card drawn") { await drawn().contains("Pricing.cs:1-11") }
+        // (A narrow window wraps it past the limit, and it opens as a peek: open everything to start from there.)
+        await keys("zR")
+        await waitAsync("every card open") { await drawn().contains("more lines") == false }
+        // One card closes (zc) and opens again (za); zM closes every card, zR opens every card.
+        await keys("zc")
+        await waitAsync("the card folded to a peek") { await drawn().contains("more lines") }
+        await keys("za")
+        await waitAsync("the card open again") { await drawn().contains("more lines") == false }
+        await keys("zM")
+        await waitAsync("every card closed") { await drawn().contains("more lines") }
+        await keys("zR")
+        await waitAsync("every card open") { await drawn().contains("more lines") == false }
+        step("za folds a card to a peek (its first rows and how many more) and opens it again; zM and zR do every card")
+        // A table and a callout are drawn, and are source while the cursor is in them.
+        _ = await lua("""
+        vim.api.nvim_buf_set_lines(0, -1, -1, false, { '', '| Dough | Water |', '|---|---:|', '| rye | 80% |', '', '> [!note] Mind the gap', '> second line' })
+        """)
+        await waitAsync("the table and the callout drawn") {
+            let text = await drawn()
+            return text.contains("┬") && text.contains("Mind the gap")
+        }
+        _ = await lua("vim.fn.search('| rye')")
+        await waitAsync("the table as source under the cursor") { await drawn().contains("┬") == false }
+        step(
+            "a table is a grid and a callout a block, drawn away from the cursor; the one the cursor is in shows its source"
+        )
+        // A Mermaid diagram is drawn from the walkthrough's text: its fence is hidden, its picture is rows of the grid
+        // (Mermaider's
+        // native library, drawn by TrimDiagram), and the cursor in the fence shows the source with the picture still
+        // there.
+        if TrimWindowController.mermaid == nil {
+            step("(diagrams not checked: Mermaider's library is not built; `MERMAIDER_SRC=... mise run mermaider`)")
+        } else {
+            func screenRows() -> [String] {
+                let screen = shell.editor.screen
+                guard let grid = screen.grids[screen.cursorGrid] else { return [] }
+                return (0 ..< grid.rows).map { row in (0 ..< grid.cols).map { grid[row, $0].text.isEmpty ? " " : grid[
+                    row,
+                    $0
+                ].text }.joined() }
+            }
+            func pictureRows() -> Int {
+                screenRows().count { $0.unicodeScalars.contains { $0.value >= DiagramStore.base } }
+            }
+            _ = await lua("""
+            vim.api.nvim_buf_set_lines(0, -1, -1, false, { '', '```mermaid', 'graph LR', '  Xnode --> Ynode', '```', 'after the diagram' })
+            vim.cmd('normal! G')
+            """)
+            await wait("the diagram's rows on the screen") { pictureRows() >= 2 }
+            guard !screenRows().contains(where: { $0.contains("graph LR") })
+            else { fail("the diagram's source shows beside its picture") }
+            guard screenRows().contains(where: { $0.contains("after the diagram") })
+            else { fail("the text after the diagram is not on the screen") }
+            let rows = pictureRows()
+            _ = await lua("vim.fn.search('graph LR')")
+            await wait("the fence as source under the cursor") { screenRows().contains { $0.contains("graph LR") } }
+            guard pictureRows() == rows
+            else { fail("the picture changed when the source was shown: \(rows) rows, then \(pictureRows())") }
+            step(
+                "a ```mermaid block is drawn as a picture in the editor (rows of the grid), its source shows under the cursor"
+            )
+            // A diagram with an `animate` block moves: while its rows are on screen a clock draws its frames; paused it
+            // draws
+            // none; scrolled away it stops (an idle editor wakes nothing), and it starts again when it is back.
+            let player = shell.editor.diagramPlayer
+            _ = await lua("""
+            vim.api.nvim_buf_set_lines(0, -1, -1, false, { '', '```mermaid', 'flowchart LR', '  client[Client] --> lb[Balancer]', '', 'animate', '  step "A request"', '    tour client -> lb "GET"', '```', 'after the animation' })
+            vim.cmd('normal! G')
+            """)
+            await wait("the animated diagram playing") { player.isRunning && player.framesPlayed > 3 }
+            await keys("g<Space>")
+            await wait("the diagrams paused") { player.isPaused }
+            try? await Task.sleep(for: .milliseconds(300))
+            let held = player.framesPlayed
+            try? await Task.sleep(for: .milliseconds(500))
+            guard player.framesPlayed == held
+            else { fail("frames were drawn while paused: \(held), then \(player.framesPlayed)") }
+            await keys("g<Space>")
+            await wait("the diagrams playing again") { player.framesPlayed > held + 3 }
+            // The bar under the picture: a press on the track holds the animation where it is and a drag follows it;
+            // the mark
+            // plays and pauses; a press elsewhere on the picture is not for it.
+            func bar() -> (id: Int, left: Double, width: Double, first: Int, last: Int)? {
+                let screen = shell.editor.screen
+                guard let grid = screen.grids[screen.cursorGrid] else { return nil }
+                let column = Double(screen.placements[screen.cursorGrid]?.col ?? 0)
+                var found: (id: Int, left: Double, width: Double, first: Int, last: Int)?
+                for row in 0 ..< grid.rows {
+                    for col in 0 ..< grid.cols {
+                        guard let (id, _) = DiagramStore.decode(grid[row, col].text),
+                              let entry = DiagramStore.shared.entry(id), entry.playback != nil else { continue }
+                        let left = (column + Double(col)) * Double(shell.editor.metrics.width)
+                        if found?.id == id { found?.last = row } else {
+                            found = (id, left, Double(entry.image.size.width), row, row)
+                        }
+                    }
+                }
+                return found
+            }
+            guard let strip = bar() else { fail("no animated picture on the screen") }
+            let height = Double(shell.editor.metrics.height)
+            // A row of the document is where the part that is shown puts it on the screen.
+            func screenY(_ row: Int) -> Double {
+                let place = Double(shell.editor.screen.placements[shell.editor.screen.cursorGrid]?.row ?? 0)
+                return (Double(row) - shell.editor.viewportTop + place + 0.3) * height
+            }
+            func point(_ fraction: Double, row: Int) -> CGPoint {
+                let track = ScrubStrip.track(width: strip.width)
+                return CGPoint(x: strip.left + track.from + (track.to - track.from) * fraction, y: screenY(row))
+            }
+            guard let duration = DiagramStore.shared.entry(strip.id)?.playback?.diagram.duration, duration > 0
+            else { fail("the animated picture has no length") }
+            guard !shell.editor.scrubPress(at: point(0.5, row: strip.first)) else {
+                fail("a press on the picture, away from its bar, was taken for the bar")
+            }
+            guard shell.editor.scrubPress(at: point(0.5, row: strip.last))
+            else { fail("a press on the bar was not taken") }
+            guard player.isPaused, abs(player.seconds - 0.5 * duration) < 0.05
+            else {
+                fail("a press on the middle of the bar: paused \(player.isPaused), at \(player.seconds) of \(duration)")
+            }
+            shell.editor.scrubDrag(to: point(0.25, row: strip.last))
+            guard abs(player.seconds - 0.25 * duration) < 0.05
+            else { fail("a drag did not follow: \(player.seconds) of \(duration)") }
+            shell.editor.scrubDrag(to: point(3, row: strip.last + 5))
+            guard abs(player.seconds - duration) < 0.05
+            else { fail("a drag past the end did not hold at the end: \(player.seconds)") }
+            shell.editor.scrubRelease()
+            guard !player.isPaused else { fail("it did not go on playing after the drag, as it was playing before") }
+            let mark = CGPoint(x: strip.left + 10, y: screenY(strip.last))
+            guard shell.editor.scrubPress(at: mark), player.isPaused else { fail("the mark did not pause") }
+            guard shell.editor.scrubPress(at: mark), !player.isPaused else { fail("the mark did not play again") }
+            step("the bar under a diagram that moves: a press seeks, a drag follows it, the mark plays and pauses")
+            _ = await lua("vim.cmd('normal! gg')")
+            await wait("the clock stopped with the diagram off the screen") { !player.isRunning }
+            _ = await lua("vim.cmd('normal! G')")
+            await wait("the clock started again with the diagram back") { player.isRunning }
+            step(
+                "a diagram with an animate block plays while it is on screen: pause and play with g<Space>, no clock when it is scrolled away"
+            )
+        }
+        // A walkthrough is shown whole, in a window of its own that nvim never scrolls: Trim moves what is shown, by
+        // the pixel.
+        // So a scroll leaves the cursor where it is and shows nothing that was hidden, a gesture goes one way, the keys
+        // that
+        // scroll or work from the top or bottom of the screen are Trim's, a click lands where it is drawn, drawn blocks
+        // are one
+        // step for j and k, and the window follows the place it stands in.
+        _ = await lua("""
+        local extra = {}
+        for i = 1, 14 do
+          vim.list_extend(extra, { '', '## Extra ' .. i, 'Prose with `code` and more words so the line wraps around the window edge a little bit.', '',
+            '| a | b |', '|---|---|', '| 1 | 2 |', '', '@code src/Pricing.cs:1-11', '', '> [!note] A callout that has a little text in it.', '' })
+        end
+        vim.api.nvim_buf_set_lines(0, -1, -1, false, extra)
+        """)
+        try? await Task.sleep(for: .seconds(1.5))
+        _ = await lua("vim.cmd('normal! gg')")
+        try? await Task.sleep(for: .milliseconds(500))
+        let wheelEditor = shell.editor!
+        // With the code beside it gone the place the walkthrough stands in is the whole width, and stays so: the code
+        // beside
+        // follows the cursor and would change the width (and so where the text wraps) in the middle of the steps below.
+        _ =
+            await lua(
+                "local w = require('trim.walk').win; if w and vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end"
+            )
+        await waitAsync("the walkthrough as wide as the editor") {
+            (wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0) > 70
+        }
+        try? await Task.sleep(for: .milliseconds(800))
+        _ = await lua("""
+        require('trim.walk').stats = { front = 0, follow = 0, show = 0, refresh = 0 }
+        require('trim.mdstyle').stats.restyle = 0
+        """)
+        guard let tall = wheelEditor.screen.externalGrid, let slot = wheelEditor.screen.placements[tall],
+              let tallRows = wheelEditor.screen.grids[tall]?.rows, tallRows > slot.height * 2
+        else { fail("the walkthrough is not shown whole in a window of its own") }
+        let cellHeight = Double(wheelEditor.metrics.height)
+        func scrollEvent(dx: Int32, dy: Int32, phase: Int64) -> NSEvent? {
+            guard let cg = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0
+            ) else { return nil }
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            return NSEvent(cgEvent: cg)
+        }
+        func gesture(dx: Int32, dy: Int32, events: Int) async -> [Double] {
+            var tops: [Double] = []
+            for index in 0 ..< events {
+                if let event = scrollEvent(dx: dx, dy: dy, phase: index == 0 ? 1 : 2) {
+                    wheelEditor.scrollWheel(with: event)
+                }
+                try? await Task.sleep(for: .milliseconds(8))
+                tops.append(wheelEditor.viewportTop)
+            }
+            return tops
+        }
+        func nvimView() async -> String {
+            await lua(
+                "return vim.fn.line('.') .. ' ' .. vim.fn.line('w0') .. ' ' .. vim.fn.winsaveview().leftcol .. ' ' .. vim.fn.mode()"
+            )?
+                .stringValue ?? "?"
+        }
+        let beforeScroll = await nvimView()
+        // A swipe down that drifts sideways: 250 events, 5 points down and 3 across each.
+        let tops = await gesture(dx: 3, dy: -5, events: 250)
+        try? await Task.sleep(for: .milliseconds(600))
+        guard await nvimView() == beforeScroll else {
+            await fail("a scroll moved nvim's cursor or window: \(beforeScroll), then \(nvimView())")
+        }
+        let moved = (tops.last ?? 0) - (tops.first ?? 0)
+        let steps = zip(tops, tops.dropFirst()).map { $1 - $0 }
+        guard moved > 40, (steps.min() ?? 0) >= 0, (steps.max() ?? 9) < 0.5 else {
+            fail(
+                "the part shown did not follow the finger evenly: moved \(moved), steps \(steps.min() ?? 0) to \(steps.max() ?? 0)"
+            )
+        }
+        let work = await lua("""
+        return vim.inspect({ restyle = require('trim.mdstyle').stats.restyle, front = require('trim.walk').stats.front,
+          show = require('trim.walk').stats.show })
+        """)?.stringValue ?? "nil"
+        guard work.contains("restyle = 0"), work.contains("front = 0"), work.contains("show = 0")
+        else { fail("scrolling made work of the cursor's: \(work)") }
+        // A swipe sideways does not scroll up and down.
+        let held = wheelEditor.viewportTop
+        _ = await gesture(dx: -12, dy: 2, events: 40)
+        guard abs(wheelEditor.viewportTop - held) < 0.01 else {
+            fail("a swipe sideways moved the text up and down: \(held), then \(wheelEditor.viewportTop)")
+        }
+        // The cursor is off the screen now (it did not move); a key brings what is shown back to it.
+        await keys("j")
+        await waitAsync("what is shown back at the cursor") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop && row < wheelEditor.viewportTop + Double(slot.height)
+        }
+        // The keys that scroll, from the top, the middle and the bottom of what is shown.
+        await keys("gg")
+        await waitAsync("the top") { wheelEditor.viewportTop == 0 }
+        await keys("<C-d>")
+        await waitAsync("half a screen down") {
+            wheelEditor.viewportTop >= Double(slot.height / 2) - 1 && wheelEditor.screen.cursorRow >= slot
+                .height / 2 - 1
+        }
+        // L and H: the last line that starts in what is shown, and the first (a line that began above it is not shown).
+        await keys("L")
+        await waitAsync("the bottom of what is shown") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop + Double(slot.height) / 2
+                && row < wheelEditor.viewportTop + Double(slot.height)
+        }
+        await keys("H")
+        await waitAsync("the top of what is shown") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return row >= wheelEditor.viewportTop.rounded(.up)
+                && row < wheelEditor.viewportTop + Double(slot.height) / 2
+        }
+        await keys("<C-u>")
+        await keys("gg")
+        await waitAsync("the top again") { wheelEditor.viewportTop == 0 }
+        // A click lands where it is drawn: on a row of text near the middle of what is shown, after the walkthrough has
+        // been
+        // scrolled; a drag along it selects.
+        // (A cursor that moves within a third of a second of a scroll does not bring what is shown to it.)
+        try? await Task.sleep(for: .milliseconds(500))
+        _ = await lua("""
+        for number, text in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          if text == '## Extra 3' then vim.api.nvim_win_set_cursor(0, { number, 0 }) break end
+        end
+        """)
+        await waitAsync("what is shown at the third extra step") {
+            let row = Double(wheelEditor.screen.cursorRow)
+            return wheelEditor.viewportTop > 20 && row >= wheelEditor.viewportTop
+                && row < wheelEditor.viewportTop + Double(slot.height)
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+        // A little more by the finger, so what is shown is not on a whole row.
+        _ = await gesture(dx: 0, dy: -5, events: 3)
+        func textRow() -> Int? {
+            guard let grid = wheelEditor.screen.grids[tall] else { return nil }
+            let middle = Int(wheelEditor.viewportTop) + slot.height / 2
+            var best: (row: Int, distance: Int)?
+            for row in Int(wheelEditor.viewportTop.rounded(.up)) + 2 ..< min(
+                Int(wheelEditor.viewportTop) + slot.height - 2,
+                grid.rows
+            ) {
+                let text = (0 ..< grid.cols).map { grid[row, $0].text.isEmpty ? " " : grid[row, $0].text }.joined()
+                guard text.contains("Prose with") else { continue }
+                if best == nil || abs(row - middle) < best!.distance { best = (row, abs(row - middle)) }
+            }
+            return best?.row
+        }
+        guard let clicked = textRow() else { fail("no line of text in what is shown to click on") }
+        func mouse(_ type: NSEvent.EventType, row: Int, col: Int) {
+            let y = (Double(row) - wheelEditor.viewportTop + Double(slot.row) + 0.5) * cellHeight
+            let x = (Double(slot.col + col) + 0.5) * Double(wheelEditor.metrics.width)
+            let inWindow = wheelEditor.convert(CGPoint(x: x, y: y), to: nil)
+            guard let event = NSEvent.mouseEvent(
+                with: type, location: inWindow, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: shell.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ) else { fail("no mouse event") }
+            switch type {
+            case .leftMouseDown: wheelEditor.mouseDown(with: event)
+            case .leftMouseDragged: wheelEditor.mouseDragged(with: event)
+            default: wheelEditor.mouseUp(with: event)
+            }
+        }
+        let topAtClick = wheelEditor.viewportTop
+        mouse(.leftMouseDown, row: clicked, col: 4)
+        mouse(.leftMouseUp, row: clicked, col: 4)
+        for _ in 0 ..< 150
+            where wheelEditor.screen.cursorRow != clicked
+        {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        if wheelEditor.screen.cursorRow != clicked {
+            let info =
+                await lua(
+                    "return vim.fn.line('.') .. ':' .. vim.fn.col('.') .. ' ' .. vim.fn.mode() .. ' ' .. vim.fn.getline('.'):sub(1, 40)"
+                )?
+                .stringValue ?? "?"
+            fail(
+                "a click on row \(clicked) put the cursor on row \(wheelEditor.screen.cursorRow) (the part shown began at \(topAtClick), now \(wheelEditor.viewportTop)); nvim: \(info)"
+            )
+        }
+        mouse(.leftMouseDown, row: clicked, col: 4)
+        mouse(.leftMouseDragged, row: clicked, col: 30)
+        mouse(.leftMouseUp, row: clicked, col: 30)
+        await waitAsync("a drag selects") {
+            await nvimView().hasSuffix(" v") && wheelEditor.screen.cursorRow == clicked
+        }
+        await keys("<Esc>")
+        // j and k step over what is drawn as one step: a table, a callout or a picture; { and } do not stop inside one.
+        let blocks = await lua("""
+        local md = require('trim.mdstyle')
+        local buf = vim.api.nvim_get_current_buf()
+        local table_block, picture, callout
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        for _, b in ipairs(md.blocks[buf]) do
+          if not table_block and lines[b.first]:match('^|') then table_block = b end
+          if not callout and lines[b.first]:match('^> %[!') then callout = b end
+          if not picture and lines[b.first]:match('^```mermaid') then
+            for l = b.first + 1, b.last - 1 do if lines[l] == '' then picture = b end end
+          end
+        end
+        return vim.inspect({ table_first = table_block and table_block.first, table_last = table_block and table_block.last,
+          picture_first = picture and picture.first, picture_last = picture and picture.last,
+          callout_first = callout and callout.first, callout_last = callout and callout.last })
+        """)?.stringValue ?? "nil"
+        var numbers: [String: Int] = [:]
+        for match in blocks.matches(of: /(\w+) = (\d+)/) {
+            numbers[String(match.1)] = Int(match.2)
+        }
+        func number(_ name: String) -> Int? { numbers[name] }
+        guard let tableFirst = number("table_first"), let tableLast = number("table_last"),
+              let pictureFirst = number("picture_first"), let pictureLast = number("picture_last")
+        else { fail("no table and picture blocks to move over: \(blocks)") }
+        func line() async -> Int { await lua("return vim.fn.line('.')")?.integerValue.map(Int.init) ?? 0 }
+        _ = await lua("vim.api.nvim_win_set_cursor(0, { \(tableFirst - 1), 0 })")
+        await keys("j")
+        await waitAsync("j over the table") { await line() == tableLast + 1 }
+        await keys("k")
+        await waitAsync("k back over it") { await line() == tableFirst - 1 }
+        _ = await lua("vim.api.nvim_win_set_cursor(0, { \(pictureFirst - 3), 0 })")
+        await keys("}")
+        try? await Task.sleep(for: .milliseconds(300))
+        let first = await line()
+        await keys("}")
+        try? await Task.sleep(for: .milliseconds(300))
+        let second = await line()
+        guard !(first >= pictureFirst && first <= pictureLast),
+              !(second >= pictureFirst && second <= pictureLast)
+        else {
+            fail(
+                "} stopped inside a picture's source: \(first), then \(second) (the picture is lines \(pictureFirst) to \(pictureLast))"
+            )
+        }
+        guard second > pictureLast || first > pictureLast else {
+            fail("} did not go past the picture: \(first), then \(second)")
+        }
+        // A click on a drawn block (its rows are virtual rows under the line before it) goes into it, to edit, and is
+        // not the
+        // start of a selection.
+        guard let calloutFirst = number("callout_first"), let calloutLast = number("callout_last")
+        else { fail("no callout to click on: \(blocks)") }
+        await keys("<Esc>")
+        for (name, first, last, below) in [
+            ("a table", tableFirst, tableLast, 0), ("a callout", calloutFirst, calloutLast, 0),
+            ("a picture", pictureFirst, pictureLast, 3),
+        ] {
+            _ = await lua("vim.api.nvim_win_set_cursor(0, { \(first - 1), 0 }); vim.cmd('normal! 0')")
+            await waitAsync("what is shown at \(name)") {
+                let row = Double(wheelEditor.screen.cursorRow)
+                return row >= wheelEditor.viewportTop && row < wheelEditor.viewportTop + Double(slot.height) - 6
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            let under = await lua("return vim.fn.screenpos(0, \(first - 1), 1).row")?.integerValue.map(Int.init) ?? 0
+            guard under > 0 else { fail("no row for the line before \(name)") }
+            mouse(.leftMouseDown, row: under + below, col: 8)
+            mouse(.leftMouseDragged, row: under + below, col: 9)
+            mouse(.leftMouseUp, row: under + below, col: 9)
+            await waitAsync("a click on \(name) going into it") {
+                let at = await line()
+                return at >= first && at <= last
+            }
+            // (The selection a drag starts is cancelled a moment after the click is settled.)
+            for _ in 0 ..< 50 where await !nvimView().hasSuffix(" n") {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            guard await nvimView().hasSuffix(" n")
+            else { await fail("a click on \(name) started a selection: \(nvimView())") }
+            await keys("<Esc>")
+        }
+        await keys("ge")
+        // The window follows the place it stands in.
+        let width = wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0
+        let size = shell.window.contentView?.frame.size ?? NSSize(width: 1100, height: 760)
+        shell.window.setContentSize(NSSize(width: size.width - 300, height: size.height))
+        await waitAsync("the window as wide as the place it stands in") {
+            let now = wheelEditor.screen.grids[wheelEditor.screen.externalGrid ?? 0]?.cols ?? 0
+            return now > 0 && now < width && now == wheelEditor.screen.placements[wheelEditor.screen.externalGrid ?? 0]?
+                .width
+        }
+        shell.window.setContentSize(size)
+        // Another file comes into it: the walkthrough steps aside (and is whole again when it is back).
+        let walkthroughFile = await lua("return vim.api.nvim_buf_get_name(0)")?.stringValue ?? ""
+        _ = await lua("vim.cmd('edit src/Pricing.cs')")
+        await waitAsync("the walkthrough stepping aside for a file") {
+            let name = await lua("return vim.fn.expand('%:t')")?.stringValue
+            return wheelEditor.screen.externalGrid == nil && name == "Pricing.cs"
+        }
+        _ = await lua("vim.cmd('edit ' .. vim.fn.fnameescape('\(walkthroughFile)'))")
+        await waitAsync("the walkthrough whole again") { wheelEditor.screen.externalGrid != nil }
+        step(
+            "a walkthrough is shown whole in a window nvim never scrolls: a scroll keeps the cursor and does no work of its own, a gesture has one axis, the screen keys, clicks and drags work on what is drawn, drawn blocks are one step for j k { }, it follows its place and steps aside for a file"
+        )
+        _ = try? await shell.session.channel.lua("vim.cmd('only'); vim.cmd('silent! %bwipeout!')")
     }
 
     /// A big file, and one with a very long line, open plain and at once: no tree-sitter, no folds, no language server.
@@ -3914,6 +4564,54 @@ struct TrimCheck {
             "local Oven = {}\n\n--- Heats the oven to a temperature in degrees.\nfunction Oven.heat(degrees)\n  assert(degrees < 300, 'too hot')\n  return { degrees = degrees, ready = false, steam = true }\nend\n\nreturn Oven\n"
         )
         write(bakery + "/notes.txt", "to do: buy flour\n")
+        let tour = TrimFolder.path(for: bakery) + "/" + TrimFolder.walkthroughs + "/oven.walk.md"
+        write(
+            tour,
+            """
+            ---
+            by: claude
+            model: claude-opus
+            ---
+            # How the oven and the dough meet
+
+            The oven heats to a temperature and the dough carries its own water. Nothing else decides when a loaf is ready.
+
+            ## The oven heats
+            `Oven.heat` refuses anything over 300 degrees, then reports what it knows.
+
+            > [!warning] The limit is a bare number. Two callers already pass Fahrenheit.
+
+            @code Oven.heat
+            @ask Why is the limit in code and not in the recipe?
+
+            ## The dough knows its water
+            Hydration is a ratio, so the water for a batch is the flour times it.
+
+            ```mermaid
+            flowchart LR
+              Flour --> Dough
+              Water --> Dough
+              Dough --> Loaf
+              Oven --> Loaf
+            ```
+
+            | Dough | Hydration |
+            |---|---|
+            | sourdough | 75% |
+            | baguette | 70% |
+
+            @code Dough.Water
+
+            ## Before you merge
+            Nothing else changed in the oven.
+            @diff src/oven.lua
+
+            - [x] Heat limit checked
+            - [ ] Hydration ratios reviewed
+            - [ ] Run the tests
+            @run Tests: make test
+            """
+        )
         let sessions = [
             HeedSession(
                 id: "d1", title: "Tune the oven curve", agent: "claude", state: "working", needsYou: false,
@@ -3957,6 +4655,37 @@ struct TrimCheck {
         try? await Task.sleep(for: .seconds(1.5))
         snap("window")
         step("docshots: the window")
+        // Wide enough for the code beside it, as on a big screen.
+        let before = ctrl.window.contentView?.frame.size ?? NSSize(width: 1100, height: 760)
+        ctrl.window.setContentSize(NSSize(width: 1440, height: 880))
+        try? await Task.sleep(for: .milliseconds(600))
+        ctrl.openWalkthrough(tour)
+        await waitAsync("the walkthrough") { await bufferIs("oven.walk.md") }
+        try? await Task.sleep(for: .seconds(1.5))
+        _ = try? await ctrl.session.channel.lua("vim.api.nvim_input(...)", args: [.string("gg]]")])
+        try? await Task.sleep(for: .seconds(2))
+        snap("walkthrough")
+        // A diagram drawn from the walkthrough's own text.
+        _ = try? await ctrl.session.channel.lua("vim.cmd('silent! /The dough knows'); vim.cmd('normal! zt')")
+        if TrimWindowController.mermaid != nil {
+            await wait("the diagram's rows on the screen") {
+                let screen = ctrl.editor.screen
+                guard let grid = screen.grids[screen.cursorGrid] else { return false }
+                return (0 ..< grid.rows).contains { row in
+                    (0 ..< grid.cols).contains { DiagramStore.decode(grid[row, $0].text) != nil }
+                }
+            }
+        }
+        try? await Task.sleep(for: .seconds(0.8))
+        snap("walkthrough-diagram")
+        // The last step: a change, a checklist and a command to run.
+        _ = try? await ctrl.session.channel.lua("vim.cmd('silent! /Before you merge'); vim.cmd('normal! zt')")
+        try? await Task.sleep(for: .seconds(1.5))
+        snap("walkthrough-review")
+        _ = try? await ctrl.session.channel.lua("vim.cmd('only')")
+        ctrl.window.setContentSize(before)
+        try? await Task.sleep(for: .milliseconds(600))
+        step("docshots: a walkthrough")
 
         ctrl.showThemePicker(nil)
         await wait("the colour schemes") { ctrl.listPicker != nil }
