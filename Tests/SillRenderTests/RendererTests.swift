@@ -419,13 +419,11 @@ struct RendererTests {
         let width = 6 * canvas.cellWidth, height = canvas.cellHeight * 5 / 2
         // Opaque green, premultiplied BGRA, at this canvas's scale.
         var pixels = Data(count: width * height * 4)
-        pixels.withUnsafeMutableBytes { bytes in
-            for i in 0 ..< width * height {
-                bytes[i * 4] = 0x40
-                bytes[i * 4 + 1] = 0xC8
-                bytes[i * 4 + 2] = 0x20
-                bytes[i * 4 + 3] = 0xFF
-            }
+        for i in 0 ..< width * height {
+            pixels[i * 4] = 0x40
+            pixels[i * 4 + 1] = 0xC8
+            pixels[i * 4 + 2] = 0x20
+            pixels[i * 4 + 3] = 0xFF
         }
         let image = DiagramImage(
             pixelWidth: width, pixelHeight: height, bytesPerRow: width * 4, pixels: pixels,

@@ -29,12 +29,7 @@ jobs:
       # the backstop, well under the job's limit.
       - name: Test
         timeout-minutes: 10
-        run: |
-          swift build --build-tests > "$RUNNER_TEMP/build.log" 2>&1 || {
-            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/build.log" | grep -E '\.swift:[0-9]+:[0-9]+: error' | sort -u | head -80
-            exit 1
-          }
-          mise run test
+        run: mise run test
 
       - name: Release build
         run: mise run bundle
