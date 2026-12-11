@@ -3707,6 +3707,10 @@ struct TrimCheck {
                 let at = await line()
                 return at >= first && at <= last
             }
+            // (The selection a drag starts is cancelled a moment after the click is settled.)
+            for _ in 0 ..< 50 where await !nvimView().hasSuffix(" n") {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
             guard await nvimView().hasSuffix(" n")
             else { await fail("a click on \(name) started a selection: \(nvimView())") }
             await keys("<Esc>")
