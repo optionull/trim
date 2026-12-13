@@ -473,3 +473,67 @@ struct TreeFilterTests {
         ))
     }
 }
+
+@Suite("What the tree does to files")
+struct FileOpsTests {
+    private func folder() throws -> String {
+        let root = RealPath.of(NSTemporaryDirectory()) + "/trim-ops-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    @Test("a new file is made in the folder, with the folders in its name, and never over another")
+    func create() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        #expect(try FileOps.create("a.cs", in: root, directory: false) == root + "/a.cs")
+        #expect(FileManager.default.fileExists(atPath: root + "/a.cs"))
+        let nested = try FileOps.create("Models/Orders/Order.cs", in: root, directory: false)
+        #expect(FileManager.default.fileExists(atPath: nested))
+        var isFolder: ObjCBool = false
+        _ = try FileOps.create("Tests", in: root, directory: true)
+        #expect(FileManager.default.fileExists(atPath: root + "/Tests", isDirectory: &isFolder) && isFolder.boolValue)
+        #expect(throws: FileOps.Failure.self) { try FileOps.create("a.cs", in: root, directory: false) }
+        for bad in ["", "  ", "/etc/x", "../x", "a/../b", "a//b", "a:b"] {
+            #expect(throws: FileOps.Failure.self) { try FileOps.create(bad, in: root, directory: false) }
+        }
+    }
+
+    @Test("rename keeps the folder, refuses a name taken and a path, and allows a change of case")
+    func rename() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let a = try FileOps.create("a.cs", in: root, directory: false)
+        _ = try FileOps.create("b.cs", in: root, directory: false)
+        #expect(try FileOps.rename(a, to: "c.cs") == root + "/c.cs")
+        #expect(!FileManager.default.fileExists(atPath: a) && FileManager.default.fileExists(atPath: root + "/c.cs"))
+        #expect(throws: FileOps.Failure.self) { try FileOps.rename(root + "/c.cs", to: "b.cs") }
+        #expect(throws: FileOps.Failure.self) { try FileOps.rename(root + "/c.cs", to: "x/y.cs") }
+        #expect(try FileOps.rename(root + "/c.cs", to: "C.cs") == root + "/C.cs")
+    }
+
+    @Test("a duplicate is beside it, numbered when taken, and a dotfile keeps its dot")
+    func duplicate() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let a = try FileOps.create("Order.cs", in: root, directory: false)
+        #expect(try FileOps.duplicate(a) == root + "/Order copy.cs")
+        #expect(try FileOps.duplicate(a) == root + "/Order copy 2.cs")
+        let dot = try FileOps.create(".gitignore", in: root, directory: false)
+        #expect(try FileOps.duplicate(dot) == root + "/.gitignore copy")
+        let dir = try FileOps.create("Src", in: root, directory: true)
+        #expect(try FileOps.duplicate(dir) == root + "/Src copy")
+    }
+
+    @Test("the Trash takes it, paths read from the root, and a new item goes in the folder or beside the file")
+    func others() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let a = try FileOps.create("gone-\(UUID().uuidString).txt", in: root, directory: false)
+        try FileOps.trash(a)
+        #expect(!FileManager.default.fileExists(atPath: a))
+        #expect(FileOps.relative(root + "/Src/a.cs", to: root) == "Src/a.cs" && FileOps.relative(root, to: root) == ".")
+        #expect(FileOps.folder(for: root + "/Src", isDirectory: true) == root + "/Src")
+        #expect(FileOps.folder(for: root + "/Src/a.cs", isDirectory: false) == root + "/Src")
+    }
+}

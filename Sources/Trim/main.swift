@@ -634,6 +634,7 @@ final class TrimWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
         if isFirst { window.setFrameAutosaveName("Trim") }
         tree = TreeController(sidebar: sidebar, persisting: !checking)
         tree.onOpen = { [weak self] path, toEditor in self?.open(file: path, toEditor: toEditor) }
+        tree.onFileOp = { [weak self] event in self?.treeChangedFile(event) }
         tree.onEscape = { [weak self] in
             self?.focusEditor()
             self?.modes.handedToEditor()
