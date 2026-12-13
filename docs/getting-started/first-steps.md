@@ -7,11 +7,16 @@ description: "Open a folder in Trim, move between the tree and the editor, switc
 
 ## Open a folder
 
-Start Trim from Finder or with a folder:
+Start Trim from Finder, or from a terminal in any folder with the `trim` command (the Homebrew cask installs it):
 
 ```sh
-open -n -a Trim --args ~/Projects/bakery
+trim                      # the current folder
+trim ~/Projects/bakery    # a folder
+trim src/Oven.cs:42:7     # a file, at a line and a column
 ```
+
+A folder opens in a window of its own (or comes forward if it is open); a file opens in the window of its repository.
+Without Homebrew, link `Trim.app/Contents/Helpers/trim` into your `PATH`.
 
 The file tree is on the left, the editor on the right. The tree shows the folder's files with git's marks
 (**M** changed, **U** new) and the branch.
