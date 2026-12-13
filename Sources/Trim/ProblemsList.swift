@@ -52,6 +52,12 @@ struct ProblemRow: Equatable {
     var code: String
     var source: String
 
+    /// The problem as a line of text to paste: `src/a.ts:3:1: error TS2307: Cannot find module...`.
+    func text(root: String) -> String {
+        let place = (path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : path) + ":\(line):\(column)"
+        return "\(place): \(Self.name(level).lowercased())\(code.isEmpty ? "" : " " + code): \(message)"
+    }
+
     static func glyph(_ level: DiagnosticLevel) -> String {
         switch level {
         case .error: "\u{f057}"
@@ -198,8 +204,19 @@ extension TrimWindowController {
             reloadProblems()
         }
         list.onKey = { [weak self] key, item in
-            guard key == "<M-CR>", let row = self?.problemRows[item.id] else { return false }
-            self?.go(to: row, then: "vim.defer_fn(function() vim.lsp.buf.code_action() end, 200)")
+            guard let self else { return false }
+            // y (or ⌘C) copies the problem whole, Y every one that is listed, one to a line: they are cut short in the
+            // list.
+            if key == "y" || key == "Y" {
+                let rows = key == "y" ? [item] : list.visible
+                let text = rows.compactMap { problemRows[$0.id]?.text(root: workspace) }.joined(separator: "\n")
+                guard !text.isEmpty else { return false }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                return true
+            }
+            guard key == "<M-CR>", let row = problemRows[item.id] else { return false }
+            go(to: row, then: "vim.defer_fn(function() vim.lsp.buf.code_action() end, 200)")
             return true
         }
         pane.onMinimize = { [weak self] in self?.hideBuildPane() }

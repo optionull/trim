@@ -15,6 +15,8 @@ printed (MSBuild, tsc, swiftc, clang, gcc, rustc), worst first, kept up to date 
 | `/` | Filter. |
 | Return | Go to the line. |
 | Alt+Enter | Go there and ask for the code actions. |
+| `y` or ⌘C | Copy the problem whole, as `src/a.ts:3:1: error TS2307: message`. |
+| `Y` | Copy every problem that is listed, a line each. |
 | Escape | Back to the code. |
 
 In the tree a file with a diagnostic has a wavy line in the colour of its worst one.

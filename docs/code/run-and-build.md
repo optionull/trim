@@ -14,7 +14,8 @@ keyboard stays in the code. ⌘J goes into the pane and back, ⇧⌘J closes it.
 It is read from the folder, never built to find out:
 
 - `.sln`, `.slnx`, `.csproj`, `Package.swift` and `Cargo.toml` (build, run, test)
-- `Makefile` targets, mise tasks, `justfile` recipes and `package.json` scripts
+- `Makefile` targets, `justfile` recipes and `package.json` scripts (the ones npm runs by itself, `postinstall` and `pretest`, are left out)
+- mise tasks, as `mise tasks ls` lists them: those of `mise.toml` and `mise.local.toml`, inline `[tasks]` tables and file tasks (`mise-tasks/`). Without mise, or when it does not trust the config, the `[tasks.name]` tables are read
 - VS Code's `.vscode/tasks.json` (the task in the default build group is what ⇧⌘B builds) and
   `.vscode/launch.json` (node, python, .NET and native programs)
 

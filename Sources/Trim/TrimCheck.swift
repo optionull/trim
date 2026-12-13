@@ -1805,6 +1805,31 @@ struct TrimCheck {
         guard list.cursor == picked
         else { fail("the list jumped away from the row that was clicked: \(String(describing: list.cursor))") }
         step("problems keep their places between listings, and a click leaves the keyboard on the row clicked")
+        // A problem is copied whole (the list cuts it short): `y` and ⌘C the one under the cursor, `Y` every one
+        // listed.
+        func pasted() -> String { NSPasteboard.general.string(forType: .string) ?? "" }
+        func press(_ characters: String, code: UInt16, command: Bool = false) {
+            list.keyDown(with: key(characters, code: code, flags: command ? [.command] : []))
+        }
+        NSPasteboard.general.clearContents()
+        press("y", code: 16)
+        let one = pasted()
+        guard one.contains(":"),
+              one.contains("error") || one.contains("warning") || one.contains("info") || one.contains("hint"),
+              !one.contains("\n")
+        else { fail("y did not copy the problem under the cursor as a line: \(one)") }
+        NSPasteboard.general.clearContents()
+        press("c", code: 8, command: true)
+        guard pasted() == one else { fail("⌘C did not copy the problem: \(pasted())") }
+        NSPasteboard.general.clearContents()
+        press("Y", code: 16)
+        guard pasted().split(separator: "\n").count == list.visible.count, list.visible.count > 1
+        else {
+            fail(
+                "Y did not copy every problem listed: \(pasted().split(separator: "\n").count) of \(list.visible.count)"
+            )
+        }
+        step("a problem is copied whole: y and ⌘C one, Y all that are listed")
         // How much the list covers: this file, its folder, or all of it.
         try? "one\n".write(toFile: folder + "/sub/c.txt", atomically: true, encoding: .utf8)
         let c = RealPath.of(folder) + "/sub/c.txt"
