@@ -27,4 +27,14 @@ printf '[theme]\ncolorscheme = "rose-pine"\n' >/tmp/trim-configs/trim/settings.t
 out=$(cd /tmp && perl -e 'alarm 120; exec @ARGV or die' env TRIM_CHECK=1 XDG_CONFIG_HOME=/tmp/trim-configs "$REPO/build/Trim.app/Contents/MacOS/Trim" 2>&1 | grep -E "^trim check" || true)
 echo "$out" | grep -q "^trim check: passed$" || { echo "$out"; echo "CHECK frame FAILED"; exit 1; }
 echo "trim check: passed"
+# C# against a real Roslyn (a few minutes: it starts a server on a small solution): its own run, where there is a .NET SDK. The
+# group says so itself when Roslyn is not in Trim's cache yet (TRIM_CHECK_CSHARP=1 downloads it).
+if command -v dotnet >/dev/null 2>&1; then
+  out=$(cd /tmp && perl -e 'alarm 600; exec @ARGV or die' env TRIM_CHECK=1 TRIM_CHECK_ONLY=csharp XDG_CONFIG_HOME=/tmp/trim-configs "$REPO/build/Trim.app/Contents/MacOS/Trim" 2>&1 | grep -E "^trim check|not checked" || true)
+  echo "$out" | grep -q "^trim check: passed$" || { echo "$out"; echo "CHECK csharp FAILED"; exit 1; }
+  echo "$out" | grep -q "not checked" && SKIPPED="$SKIPPED csharp"
+  echo "trim check (C#): passed"
+else
+  SKIPPED="$SKIPPED csharp(no dotnet)"
+fi
 echo "ALL VERIFIED${SKIPPED:+ (skipped: $SKIPPED)}"
