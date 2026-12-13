@@ -126,7 +126,28 @@ struct CommandTests {
         let installed = try String(contentsOfFile: skills + "/trim-walkthrough/SKILL.md", encoding: .utf8)
         #expect(installed.hasPrefix("---\nname: trim-walkthrough") && installed == WalkSkill.text)
         #expect(trim(["walk", "format"], in: root).out.first == WalkSkill.text)
-        #expect(trim(["nonsense"], in: root).code == 2)
+        #expect(trim(["walk", "bogus"], in: root).code == 2)
+    }
+
+    @Test(
+        "without a command, trim opens what it is given: a folder as a workspace, a file at its line and column, none is here"
+    )
+    func openPlaces() throws {
+        let root = try repo()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let here = trim([], in: root)
+        #expect(here.code == 0 && here.opened.count == 1)
+        #expect(here.opened[0].host == "workspace" && here.opened[0].absoluteString
+            .contains(URL(fileURLWithPath: root).lastPathComponent))
+        let folder = trim(["src"], in: root)
+        #expect(folder.opened.first?.host == "workspace" && folder.opened.first?.query?.hasSuffix("/src") == true)
+        let file = trim(["src/Pricing.cs:7:3"], in: root)
+        #expect(file.opened.first?.host == "open")
+        let query = file.opened.first?.query ?? ""
+        #expect(query.contains("/src/Pricing.cs") && query.contains("line=7") && query.contains("column=3"))
+        let missing = trim(["nowhere"], in: root)
+        #expect(missing.code == 2 && missing.opened.isEmpty && missing.err.first?.contains("nowhere") == true)
+        #expect(trim(["--help"], in: root).out.first?.hasPrefix("usage: trim [folder") == true)
     }
 
     @Test("a walkthrough in .trim is checked against the worktree the tool is run in, not the one the folder is in")

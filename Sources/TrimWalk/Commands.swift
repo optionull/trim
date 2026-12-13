@@ -4,7 +4,8 @@ import Foundation
 /// arguments, so it is tested without a process; the `trim` tool only passes `CommandLine.arguments` to it.
 public enum WalkCommands {
     public static let usage = """
-    usage: trim walk check <file> [--root <dir>] [--json]   check a walkthrough; exit 1 when it has errors
+    usage: trim [folder or file[:line[:column]]]...         open them in Trim (no argument: the current folder)
+           trim walk check <file> [--root <dir>] [--json]   check a walkthrough; exit 1 when it has errors
            trim walk resolve <file> [--root <dir>] [--json] where each anchor lands: file, lines and the first line of code
            trim walk stamp <file> [--refresh] [--root <dir>] record each anchor's fingerprint and the commit (--refresh: again, all)
            trim walk new "<title>" [--for <path>]           make a skeleton in .trim/walkthroughs, print its path
@@ -13,6 +14,43 @@ public enum WalkCommands {
            trim walk format                                 print the skill that teaches the format
            trim skill install [--dir <folder>]              install the skill (default ~/.claude/skills)
     """
+
+    /// Opens each of `places` in Trim: a folder as a window on it, a file (with `:line` and `:column` after it) in the
+    /// window
+    /// of its folder.
+    static func openPlaces(_ places: [String], cwd: String, err: (String) -> Void, open: (URL) -> Void) -> Int32 {
+        var failed = false
+        for place in places {
+            var path = (place as NSString).expandingTildeInPath
+            var line: Int?, column: Int?
+            if !FileManager.default.fileExists(atPath: path.hasPrefix("/") ? path : cwd + "/" + path) {
+                // `file.cs:12:3` or `file.cs:12`
+                var parts = path.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+                if parts.count >= 3, let c = Int(parts[parts.count - 1]), let l = Int(parts[parts.count - 2]) {
+                    column = c; line = l; parts.removeLast(2)
+                } else if parts.count >= 2, let l = Int(parts[parts.count - 1]) {
+                    line = l; parts.removeLast()
+                }
+                path = parts.joined(separator: ":")
+            }
+            let absolute = URL(fileURLWithPath: path, relativeTo: URL(fileURLWithPath: cwd)).standardizedFileURL.path
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: absolute, isDirectory: &isFolder) else {
+                err("trim: no such file or folder: \(place)")
+                failed = true
+                continue
+            }
+            var components = URLComponents()
+            components.scheme = "trim"
+            components.host = isFolder.boolValue ? "workspace" : "open"
+            components.queryItems = [URLQueryItem(name: "path", value: absolute)]
+                + [("line", line), ("column", column)].compactMap { name, value in
+                    value.map { URLQueryItem(name: name, value: String($0)) }
+                }
+            if let url = components.url { open(url) }
+        }
+        return failed ? 2 : 0
+    }
 
     /// Runs one command; `out` and `err` take what it prints. The exit code: 0 ok, 1 the walkthrough has errors, 2
     /// misuse.
@@ -37,6 +75,11 @@ public enum WalkCommands {
         let root = value("--root")
         let folder = value("--dir")
         let target = value("--for")
+        if args.contains("--help") || args.contains("-h") || args.first == "help" { out(usage); return 0 }
+        // Anything that is not a command is somewhere to work: `trim` (here), `trim ~/code/x`, `trim src/a.cs:12:3`.
+        if args.first.map({ $0 != "walk" && $0 != "skill" }) ?? true {
+            return openPlaces(args.isEmpty ? ["."] : args, cwd: cwd, err: err, open: open)
+        }
         guard let group = args.first else { err(usage); return 2 }
         func absolute(_ path: String) -> String { path.hasPrefix("/") ? path : cwd + "/" + path }
         func resolver(for file: String) -> AnchorResolver {
