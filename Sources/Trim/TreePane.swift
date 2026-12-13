@@ -394,6 +394,10 @@ final class TreeOutline: NSOutlineView {
     var onToggleDotfiles: (() -> Void)?
     /// `/`: the filter.
     var onFilter: (() -> Void)?
+    /// A key that does something to a file (`a` new, `r` rename...), with the row it is on, if any.
+    var onAction: ((TreeAction, TreeNode?) -> Void)?
+    /// The right-click menu of a row (nil: the empty space).
+    var onMenu: ((TreeNode?) -> NSMenu)?
     /// The characters that are nvim's leader and local leader (Space for most configs).
     var leaders: Set<String> = [" "]
     /// A node entered; `toEditor` when the keyboard should go along to the editor.
@@ -416,6 +420,12 @@ final class TreeOutline: NSOutlineView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0 { selectRowIndexes([row], byExtendingSelection: false) }
+        return onMenu?(row >= 0 ? item(atRow: row) as? TreeNode : nil)
     }
 
     private func forward(_ event: NSEvent) {
@@ -450,6 +460,8 @@ final class TreeOutline: NSOutlineView {
             if wasG { select(row: 0) } else { pendingG = true }
         case "G": select(row: numberOfRows - 1)
         case "/": onFilter?()
+        case _ where TreeAction.forKey(key) != nil && onAction != nil:
+            if let action = TreeAction.forKey(key) { onAction?(action, node) }
         case "I": onToggleIgnored?()
         case "H": onToggleDotfiles?()
         case "l":
@@ -682,6 +694,12 @@ final class TreeController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
     var onForward: ((NSEvent) -> Void)?
     /// The editor's colours changed (or the first arrived).
     var onPalette: ((TreePalette) -> Void)?
+    /// A file was made, renamed or moved to the Trash by the tree: the editor follows.
+    var onFileOp: ((TreeFileEvent) -> Void)?
+    /// The questions the tree asks and where it says what went wrong (replaced by the check).
+    var askName: (String, String) -> String? = { TreeDialogs.askName($0, $1) }
+    var confirmTrash: (String, Bool) -> Bool = { TreeDialogs.confirmTrash($0, $1) }
+    var report: (String) -> Void = { TreeDialogs.report($0) }
 
     /// The leader and local leader nvim has (its config's, known once it has started).
     var leaders: Set<String> {
@@ -703,6 +721,8 @@ final class TreeController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         sidebar.filterButton.action = #selector(filterClicked(_:))
         sidebar.filterBox.field.delegate = self
         outline.onFilter = { [weak self] in self?.openFilter() }
+        outline.onAction = { [weak self] action, node in self?.perform(action, on: node) }
+        outline.onMenu = { [weak self] node in self?.menu(for: node) ?? NSMenu() }
         outline.onToggleIgnored = { [weak self] in self?.toggleIgnored() }
         outline.onToggleDotfiles = { [weak self] in self?.toggleDotfiles() }
         refreshButtons()
@@ -1084,7 +1104,7 @@ final class TreeController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         }
     }
 
-    private func show(_ node: TreeNode) {
+    func show(_ node: TreeNode) {
         if node === tree?.root {
             outline.reloadItem(nil, reloadChildren: true)
         } else {

@@ -29,6 +29,23 @@ an icon for each file type. It is kept up to date as files change on disk.
 | `I`, `H` | Show or hide what git ignores, and dotfiles. |
 | Escape | Back to the editor. |
 
+## Files
+
+Keys on the row under the cursor, and the same in the right-click menu (on empty space it offers the folder's own):
+
+| Key | What it does |
+|---|---|
+| `a` | New file in the folder, or beside the file. A name with slashes (`Models/Order.cs`) makes the folders too, and the file opens. |
+| `A` | New folder. |
+| `r` | Rename. A file open in the editor follows its new name. |
+| `c` | Duplicate: `Order copy.cs`, then `Order copy 2.cs`. |
+| `d` | Move to the Trash, after asking. Its open buffer goes with it. |
+| `y`, `Y` | Copy the path from the folder's root, or the whole path. |
+| `R` | Reveal in Finder. |
+
+Nothing is ever overwritten: a name that is taken is reported and left alone. Deleting goes through the Trash, so it can be
+got back. The language servers are not told about a rename (Roslyn does not move a class with its file).
+
 Keys that belong to nvim (the leader, `:`, Control chords like `<C-w>l`) go to nvim whatever row is selected.
 Drag the divider to size the tree.
 

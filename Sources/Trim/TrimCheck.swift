@@ -104,6 +104,7 @@ struct TrimCheck {
         // Not in a plain run: it builds a real solution (a copy of a folder named by TRIM_LOAD_FOLDER) and measures.
         if only?.contains("load") == true { await group("load") { await loadSteps() } }
         await group("tree") { await treeSteps() }
+        await group("treeops") { await treeOpsSteps() }
         await group("focus") { await focusSteps() }
         await group("forward") { await forwardSteps() }
         await group("layout") { await layoutSteps() }
@@ -177,6 +178,149 @@ struct TrimCheck {
 
     /// The tree beside the grid: what a folder holds in order, git's marks, the files changing under it, and the way to
     /// and from the editor, against a real repository.
+    /// The tree's file operations (new, rename, duplicate, copy a path, the Trash) through its keys, with the questions
+    /// it asks answered
+    /// by the check, and the editor's buffers following.
+    private func treeOpsSteps() async {
+        guard let tree = shell.tree else { fail("no tree") }
+        let manager = FileManager.default
+        let folder = RealPath.of(NSTemporaryDirectory()) + "/trim-ops-\(UUID().uuidString)"
+        try? manager.createDirectory(atPath: folder + "/src", withIntermediateDirectories: true)
+        try? "class Order {}\n".write(toFile: folder + "/src/Order.cs", atomically: true, encoding: .utf8)
+        try? "readme\n".write(toFile: folder + "/README.md", atomically: true, encoding: .utf8)
+        let previous = tree.rootPath ?? NSTemporaryDirectory()
+        defer { try? manager.removeItem(atPath: folder) }
+        for command in ["%bwipeout!", "cd " + folder] {
+            do { _ = try await shell.session.channel.command(command) } catch { fail("\(command): \(error)") }
+        }
+        await wait("the tree to follow nvim's folder") { tree.rootPath == folder && tree.visibleNodes.count >= 2 }
+        nonisolated(unsafe) var answers: [String?] = []
+        nonisolated(unsafe) var asked: [String] = []
+        nonisolated(unsafe) var told: [String] = []
+        nonisolated(unsafe) var confirm = true
+        tree.askName = { prompt, _ in asked.append(prompt); return answers.isEmpty ? nil : answers.removeFirst() }
+        tree.confirmTrash = { _, _ in confirm }
+        tree.report = { told.append($0) }
+        func node(_ name: String) -> TreeNode? { tree.visibleNodes.first { $0.name == name } }
+        func select(_ name: String) {
+            guard let row = tree.visibleNodes.firstIndex(where: { $0.name == name }) else { fail("no row \(name)") }
+            tree.outline.selectRowIndexes([row], byExtendingSelection: false)
+        }
+        func press(_ key: String) {
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: shell.window.windowNumber,
+                context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0
+            )!
+            tree.outline.keyDown(with: event)
+        }
+        func bufferName() async -> String? { await lua("return vim.api.nvim_buf_get_name(0)")?.stringValue }
+        func lua(_ code: String) async -> MessagePackValue? { try? await shell.session.channel.lua(code) }
+
+        // `a` on a folder makes a file in it (and the folders in its name), opens it, and the tree shows it.
+        select("src")
+        answers = ["Models/Item.cs"]
+        press("a")
+        await waitAsync("the new file to open in the editor") { await bufferName() == folder + "/src/Models/Item.cs" }
+        guard manager.fileExists(atPath: folder + "/src/Models/Item.cs"), asked.last == "New file in src" else {
+            fail("a new file under a folder: \(asked)")
+        }
+        await wait("the new file in the tree") { tree.tree?.reveal(folder + "/src/Models/Item.cs").node != nil }
+        step("a: a new file in the folder under the cursor, folders in its name made, opened, and in the tree")
+
+        // On a file it goes beside it; a name taken is said, and nothing is overwritten; a cancel does nothing.
+        select("README.md")
+        answers = ["NOTES.md"]
+        press("a")
+        guard manager.fileExists(atPath: folder + "/NOTES.md") else { fail("a new file beside a file") }
+        await waitAsync("the file made beside a file to open") { await bufferName() == folder + "/NOTES.md" }
+        answers = ["README.md"]
+        press("a")
+        guard told.last?.contains("already exists") == true, (try? String(
+            contentsOfFile: folder + "/README.md", encoding: .utf8
+        )) == "readme\n"
+        else { fail("a name that is taken: \(told)") }
+        answers = []
+        let before = (try? manager.contentsOfDirectory(atPath: folder))?.count
+        press("a")
+        guard (try? manager.contentsOfDirectory(atPath: folder))?.count == before
+        else { fail("a cancelled name made something") }
+        select("src")
+        answers = ["Data"]
+        press("A")
+        var isFolder: ObjCBool = false
+        guard manager.fileExists(atPath: folder + "/src/Data", isDirectory: &isFolder), isFolder.boolValue else {
+            fail("A did not make a folder")
+        }
+        step("a on a file goes beside it, a taken name is reported and kept, a cancel does nothing, A makes a folder")
+
+        // A rename moves the file the editor has open: its buffer is the same file under the new name.
+        let edited =
+            await lua(
+                "local ok, e = pcall(vim.cmd.edit, '\(folder)/src/Order.cs'); return tostring(ok) .. ' ' .. tostring(e) .. ' ' .. vim.api.nvim_buf_get_name(0)"
+            )
+        await waitAsync("Order.cs in the editor: \(edited?.stringValue ?? "no answer")") {
+            await bufferName() == folder + "/src/Order.cs"
+        }
+        tree.reveal(folder + "/src/Order.cs")
+        select("Order.cs")
+        answers = ["Orders.cs"]
+        press("r")
+        guard manager.fileExists(atPath: folder + "/src/Orders.cs"),
+              !manager.fileExists(atPath: folder + "/src/Order.cs")
+        else {
+            fail("rename did not move the file")
+        }
+        await waitAsync("the editor's buffer to follow the rename") { await bufferName() == folder + "/src/Orders.cs" }
+        step("r: the file is renamed, and the editor shows it under its new name")
+
+        // Duplicate, and the paths.
+        select("Orders.cs")
+        press("c")
+        guard manager.fileExists(atPath: folder + "/src/Orders copy.cs") else { fail("c did not duplicate") }
+        select("Orders.cs")
+        press("y")
+        guard NSPasteboard.general.string(forType: .string) == "src/Orders.cs" else {
+            fail("y: \(NSPasteboard.general.string(forType: .string) ?? "nothing")")
+        }
+        press("Y")
+        guard NSPasteboard.general.string(forType: .string) == folder + "/src/Orders.cs"
+        else { fail("Y did not copy the path") }
+        step("c duplicates; y copies the path from the root, Y the whole path")
+
+        // The Trash: asked first; then the file is gone and its buffer with it.
+        let doomed = folder + "/trim-check-trash-\(UUID().uuidString).txt"
+        try? "x\n".write(toFile: doomed, atomically: true, encoding: .utf8)
+        _ = try? await shell.session.channel.command("edit " + doomed)
+        await waitAsync("the doomed file in the editor") { await bufferName() == doomed }
+        await wait("the doomed file in the tree") { node((doomed as NSString).lastPathComponent) != nil }
+        select((doomed as NSString).lastPathComponent)
+        confirm = false
+        press("d")
+        guard manager.fileExists(atPath: doomed) else { fail("a refused Trash took the file") }
+        confirm = true
+        press("d")
+        guard !manager.fileExists(atPath: doomed) else { fail("d did not move the file to the Trash") }
+        await waitAsync("the editor to let the file's buffer go") { await bufferName() != doomed }
+        await wait("the row to go") { node((doomed as NSString).lastPathComponent) == nil }
+        step("d: asked first, then the file is in the Trash, its buffer and its row gone")
+
+        // The right-click menu has all of it for a row, and for the empty space only what needs no row.
+        let rowMenu = tree.menu(for: node("src")).items.map(\.title)
+        let spaceMenu = tree.menu(for: nil).items.map(\.title)
+        guard Set(TreeAction.allCases.map(\.title)).isSubset(of: Set(rowMenu)),
+              spaceMenu.contains("New File…"), !spaceMenu.contains("Rename…"), !spaceMenu.contains("Move to Trash")
+        else { fail("the context menu: \(rowMenu) / \(spaceMenu)") }
+        step("the context menu offers each action for a row, and the folder's own for the empty space")
+        // What is left behind is the next group's: the editor as it was, in the folder it was in.
+        tree.askName = { TreeDialogs.askName($0, $1) }
+        tree.confirmTrash = { TreeDialogs.confirmTrash($0, $1) }
+        tree.report = { TreeDialogs.report($0) }
+        for command in ["%bwipeout!", "cd " + previous] {
+            do { _ = try await shell.session.channel.command(command) } catch { fail("\(command): \(error)") }
+        }
+    }
+
     private func treeSteps() async {
         guard let tree = shell.tree else { fail("no tree") }
         guard NerdFont.register() else { fail("the icon font is not there (scripts/fonts.sh makes Vendor/fonts)") }
@@ -4950,6 +5094,15 @@ struct TrimCheck {
         )
         guard (none["error"] as? String)?.contains("no test framework") == true else {
             fail("a library was planned as tests: \(describe(none))")
+        }
+        // The way from the key to the pane: what `<leader>rl` sends runs in the Run pane and its output is shown there.
+        _ = try? await shell.session.channel.lua("""
+        require('trim.dotnet_test').last = { title = 'Tests: end to end', command = 'echo tests-ran-$((6*7))', directory = '/tmp' }
+        require('trim.dotnet_test').again()
+        """)
+        await wait("the editor's test run to show its output in the Run pane", seconds: 20) {
+            let pane = shell.runListPane
+            return pane?.current?.screenText()?.contains("tests-ran-42") == true
         }
         step(
             "running tests: the test, its class, the file and the project are found in the syntax tree and their commands are right for xUnit and TUnit"
