@@ -50,8 +50,11 @@ public enum Runnables {
     /// Every runnable in the checkout at `root`, from the files git knows (and new ones): .NET, Swift, Cargo, Node,
     /// mise, just. Ordered programs, tests, then scripts, each by name.
     public static func find(in root: String) -> [Runnable] {
-        let files = (Review.git(["ls-files", "--cached", "--others", "--exclude-standard"], in: root) ?? "")
+        var files = (Review.git(["ls-files", "--cached", "--others", "--exclude-standard"], in: root) ?? "")
             .split(separator: "\n").map(String.init)
+        // A folder git does not know (not a repository, or no commit yet is fine, but not a repository at all is not):
+        // its files.
+        if files.isEmpty { files = walk(root) }
         var found: [Runnable] = []
         for file in files {
             let name = (file as NSString).lastPathComponent
@@ -71,7 +74,9 @@ public enum Runnables {
                 found += node(read(), folder: folder, lockfiles: Set(files.filter {
                     ($0 as NSString).deletingLastPathComponent == folder
                 }.map { ($0 as NSString).lastPathComponent }))
-            } else if name == "mise.toml" || name == ".mise.toml" {
+            } else if ["mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml"].contains(name)
+                || file.hasSuffix(".config/mise/config.toml") || file.hasSuffix("mise/config.toml")
+            {
                 found += mise(read(), folder: folder)
             } else if name == "justfile" || name == "Justfile" {
                 found += just(read(), folder: folder)
@@ -81,6 +86,33 @@ public enum Runnables {
         return found.sorted {
             (order.firstIndex(of: $0.kind) ?? 0, $0.name) < (order.firstIndex(of: $1.kind) ?? 0, $1.name)
         }
+    }
+
+    /// The files of a folder that is not a repository: down to six levels, not the folders tools fill (node_modules,
+    /// build
+    /// output, `.git`).
+    static func walk(_ root: String) -> [String] {
+        let skipped: Set<String> = ["node_modules", ".git", "bin", "obj", "build", "dist", ".build", "target", "Pods"]
+        var found: [String] = []
+        func visit(_ folder: String, depth: Int) {
+            guard depth < 6,
+                  let names = try? FileManager.default
+                  .contentsOfDirectory(atPath: root + (folder.isEmpty ? "" : "/" + folder))
+            else { return }
+            for name in names.sorted() {
+                let path = folder.isEmpty ? name : folder + "/" + name
+                var isFolder: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: root + "/" + path, isDirectory: &isFolder)
+                else { continue }
+                if isFolder.boolValue {
+                    if !skipped.contains(name) { visit(path, depth: depth + 1) }
+                } else {
+                    found.append(path)
+                }
+            }
+        }
+        visit("", depth: 0)
+        return found
     }
 
     // MARK: Each ecosystem
@@ -167,7 +199,17 @@ public enum Runnables {
               let scripts = root["scripts"] as? [String: Any] else { return [] }
         let manager = lockfiles.contains("pnpm-lock.yaml") ? "pnpm" : lockfiles.contains("yarn.lock") ? "yarn" :
             lockfiles.contains("bun.lockb") || lockfiles.contains("bun.lock") ? "bun" : "npm"
-        return scripts.keys.sorted().map { script in
+        let lifecycle: Set<String> = [
+            "preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "publish", "postpublish",
+            "prepack", "pack", "postpack", "preuninstall", "uninstall", "postuninstall", "preversion", "version",
+            "postversion",
+        ]
+        // `pretest` beside `test` runs by itself before it: not an entry of its own.
+        func isHook(_ name: String) -> Bool {
+            ["pre", "post"]
+                .contains { prefix in name.hasPrefix(prefix) && scripts[String(name.dropFirst(prefix.count))] != nil }
+        }
+        return scripts.keys.sorted().filter { !lifecycle.contains($0) && !isHook($0) }.map { script in
             Runnable(
                 name: script,
                 kind: script == "test" ? .test : .script,

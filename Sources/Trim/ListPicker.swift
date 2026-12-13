@@ -545,6 +545,9 @@ final class ListPickerView: NSView {
     override func keyDown(with event: NSEvent) {
         let characters = event.charactersIgnoringModifiers ?? ""
         let control = event.modifierFlags.contains(.control), command = event.modifierFlags.contains(.command)
+        // ⌘C: the row as text (the list says what it does with it, a problem's is copied whole).
+        if command, !control, characters == "c", let item = visible.first(where: { $0.id == cursor }),
+           onKey?("y", item) == true { return }
         // Alt+Enter: what can be done to the row (a problem's code actions).
         if event.modifierFlags.contains(.option), event.keyCode == 36 || event.keyCode == 76,
            let item = visible.first(where: { $0.id == cursor })

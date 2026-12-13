@@ -65,6 +65,17 @@ public enum RunEntries {
                 origin: runnable.project != nil ? manifest : folder + manifest
             )
         }
+        // mise's tasks as mise lists them (every config, inline tables, file tasks); the files read above are what is
+        // left when it cannot say (it is not installed, or does not trust the config).
+        if let tasks = MiseTasks.list(in: root) {
+            found.removeAll { $0.source == "mise" && $0.directory == root }
+            found += tasks.map { task in
+                RunEntry(
+                    title: task.name, source: "mise", kind: task.name == "test" ? .test : .task,
+                    command: "mise run \(SillCore.Runnables.quoted(task.name))", directory: root, origin: "mise"
+                )
+            }
+        }
         found += make(in: root)
         found += VSCode.tasks(in: root)
         found += VSCode.launches(in: root)

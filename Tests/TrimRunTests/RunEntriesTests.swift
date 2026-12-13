@@ -16,6 +16,39 @@ struct RunEntriesTests {
         return root
     }
 
+    @Test("mise's own list is what shows: inline tables and file tasks too; without mise, the files are read")
+    func miseTasks() throws {
+        #expect(MiseTasks
+            .parse(
+                #"[{"name":"a","description":"does a","global":false},{"name":"g","global":true},{"name":"h","hide":true}]"#
+            )
+            == [MiseTasks.Task(name: "a", detail: "does a")])
+        #expect(MiseTasks.parse("not json") == nil)
+        // An inline table and a file task: the regex over `[tasks.name]` sees neither.
+        let root = try folder([
+            "mise.toml": "[tasks]\nlint = \"echo lint\"\n",
+            "mise-tasks/deploy": "#!/usr/bin/env bash\n#MISE description=\"Ship it\"\necho deploy\n",
+        ])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root + "/mise-tasks/deploy")
+        guard let listed = MiseTasks.list(in: root) else { return } // no mise on this machine
+        let names = Set(listed.map(\.name))
+        #expect(names.contains("lint") && names.contains("deploy"), "\(names)")
+        let titles = RunEntries.find(in: root).filter { $0.source == "mise" }.map(\.title)
+        #expect(titles.contains("lint") && titles.contains("deploy"), "\(titles)")
+    }
+
+    @Test("package.json scripts are found where git does not look, and the ones npm runs by itself are left out")
+    func npmScripts() throws {
+        let root = try folder([
+            "web/package.json": #"{"scripts":{"dev":"vite","build":"vite build","pretest":"x","test":"vitest","postinstall":"y","prebuild":"z"}}"#,
+            "web/node_modules/dep/package.json": #"{"scripts":{"nope":"1"}}"#,
+        ])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let titles = RunEntries.find(in: root).filter { $0.source == "npm" }.map(\.title)
+        #expect(titles.sorted() == ["build", "dev", "test"], "\(titles)")
+    }
+
     @Test("VS Code's JSON has comments and trailing commas")
     func jsonc() {
         let value = VSCode.parse("""
