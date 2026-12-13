@@ -956,6 +956,7 @@ final class TrimWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
             } else { showWalkthroughs(nil) }
         case "trim_walk_model": if let payload = args.first?.stringValue { walkModel(payload) }
         case "trim_walk_run": if let payload = args.first?.stringValue { walkRun(payload) }
+        case "trim_editor_run": if let payload = args.first?.stringValue { editorRun(payload) }
         case "trim_external_slot": editor.setExternalSlot(Int(args.first?.stringValue ?? "") ?? 0)
         case "trim_view": if let spec = args.first?.stringValue { editor.viewKey(spec) }
         case "trim_diagram":

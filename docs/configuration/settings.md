@@ -37,6 +37,9 @@ delay = 400
 [lsp]
 autostart = true
 
+[csharp]
+inlay_hints = false
+
 [home]
 roots = ["~/Projects"]
 
@@ -56,5 +59,6 @@ title_bar = false
 | `plugins.disabled` | Bundled plugins left out, by name. |
 | `whichkey.delay` | Milliseconds before which-key shows its hints. |
 | `lsp.autostart` | Start servers when a folder opens, from its project files. |
+| `csharp.inlay_hints` `csharp.code_lens` `csharp.auto_import` | Inlay hints, code lens and types from namespaces not yet imported, for [C#](../code/csharp.md). |
 | `home.roots` | Folders the workspace switcher looks in. |
 | `shell.title_bar` | Give the window a title bar with its buttons. |

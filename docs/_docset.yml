@@ -31,6 +31,7 @@ toc:
     children:
       - file: index.md
       - file: language-servers.md
+      - file: csharp.md
       - file: completion.md
       - file: run-and-build.md
       - file: problems.md

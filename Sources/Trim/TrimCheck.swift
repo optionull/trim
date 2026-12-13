@@ -136,6 +136,8 @@ struct TrimCheck {
         await group("windows") { await windowSteps() }
         await group("switcher") { await switcherSteps() }
         await group("walk") { await walkSteps() }
+        await group("dotnettests") { await dotnetTestSteps() }
+        await group("csharp") { await csharpSteps() }
         await group("docshots") { await docShotsSteps() }
         await group("lspshots") { await lspShotsSteps() }
         if let path = ProcessInfo.processInfo.environment["SILL_CHECK_SHOT"] {
@@ -4760,6 +4762,475 @@ struct TrimCheck {
     /// a
     /// file and the places to ask about: hover, a completion typed on a new line, and the usages list. Nothing without
     /// both variables. A server that never answers fails the run: the pictures are of what it really said.
+    /// Running the test under the cursor: what the plan for each scope is, in a project of each framework. A scratch
+    /// buffer
+    /// with a file's name is enough (the tree is read by tree-sitter, the project from the .csproj above the file).
+    private func dotnetTestSteps() async {
+        let root = RealPath.of(NSTemporaryDirectory()) + "/trim-dotnet-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func write(_ path: String, _ text: String) {
+            try? FileManager.default.createDirectory(
+                atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true
+            )
+            try? text.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        let xunitProject = root + "/Orders.Tests/Orders.Tests.csproj"
+        write(xunitProject, """
+        <Project Sdk="Microsoft.NET.Sdk"><ItemGroup>
+          <PackageReference Include="xunit" Version="2.9.0" /><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.0.0" />
+        </ItemGroup></Project>
+        """)
+        let xunit = """
+        using Xunit;
+
+        namespace Orders.Tests;
+
+        public class PricingTests
+        {
+            [Fact]
+            public void Total_adds_lines()
+            {
+                var x = 1;
+            }
+
+            [Theory]
+            [InlineData(1)]
+            public void Tax_is_a_fifth(int n)
+            {
+                var y = n;
+            }
+
+            private int Helper() => 1;
+
+            public class Nested
+            {
+                [Xunit.FactAttribute]
+                public void Inner() { }
+            }
+        }
+
+        public class TaxTests
+        {
+            [Fact]
+            public void Zero() { }
+        }
+        """
+        let xunitFile = root + "/Orders.Tests/PricingTests.cs"
+        write(xunitFile, xunit)
+        let tunitProject = root + "/Render.Tests/Render.Tests.csproj"
+        write(tunitProject, """
+        <Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="TUnit" /></ItemGroup></Project>
+        """)
+        let tunit = """
+        namespace Render.Tests
+        {
+            public class DrawTests
+            {
+                [Test]
+                public async Task Draws()
+                {
+                    await Task.CompletedTask;
+                }
+            }
+
+            public class OtherTests
+            {
+                [Test]
+                public void A() { }
+            }
+        }
+        """
+        let tunitFile = root + "/Render.Tests/DrawTests.cs"
+        write(tunitFile, tunit)
+        let libraryProject = root + "/Lib/Lib.csproj"
+        write(libraryProject, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>")
+        let libraryFile = root + "/Lib/Thing.cs"
+        write(libraryFile, "namespace Lib;\npublic class Thing { public int A() => 1; }\n")
+        func plan(_ file: String, _ text: String, _ scope: String, containing marker: String) async -> [String: Any] {
+            let line = text.components(separatedBy: "\n").firstIndex { $0.contains(marker) } ?? 0
+            let result = try? await shell.session.channel.lua("""
+            local path, text, scope, row = ...
+            local buf = vim.api.nvim_create_buf(false, true)
+            vim.api.nvim_buf_set_name(buf, path)
+            vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, '\\n'))
+            local plan, why = require('trim.dotnet_test').plan(buf, scope, row, 4)
+            vim.api.nvim_buf_delete(buf, { force = true })
+            return vim.json.encode(plan or { error = why })
+            """, args: [.string(file), .string(text), .string(scope), .int(Int64(line))])
+            guard let json = result?.stringValue, let data = json.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+            return object
+        }
+        func describe(_ object: [String: Any]) -> String { (object["command"] as? String) ??
+            "(\(object["error"] ?? "nothing"))"
+        }
+        func expect(_ got: [String: Any], _ wanted: String, _ what: String) {
+            guard (got["command"] as? String) == wanted else {
+                fail("\(what): wanted \(wanted), got \(describe(got))")
+            }
+        }
+        let proj = "'" + xunitProject + "'"
+        // xUnit: the VSTest family, `--filter` on the fully qualified name.
+        await expect(
+            plan(xunitFile, xunit, "nearest", containing: "var x = 1"),
+            "dotnet test \(proj) --filter 'FullyQualifiedName~Orders.Tests.PricingTests.Total_adds_lines'", "a test"
+        )
+        await expect(
+            plan(xunitFile, xunit, "nearest", containing: "var y = n"),
+            "dotnet test \(proj) --filter 'FullyQualifiedName~Orders.Tests.PricingTests.Tax_is_a_fifth'", "a theory"
+        )
+        await expect(
+            plan(xunitFile, xunit, "nearest", containing: "Helper()"),
+            "dotnet test \(proj) --filter 'FullyQualifiedName~Orders.Tests.PricingTests.|FullyQualifiedName~Orders.Tests.PricingTests+'",
+            "a helper: its class, and the classes nested in it"
+        )
+        await expect(
+            plan(xunitFile, xunit, "nearest", containing: "public void Inner"),
+            "dotnet test \(proj) --filter 'FullyQualifiedName~Orders.Tests.PricingTests+Nested.Inner'",
+            "a nested class's test, by an attribute with a namespace and a suffix"
+        )
+        await expect(
+            plan(xunitFile, xunit, "class", containing: "var x = 1"),
+            "dotnet test \(proj) --filter 'FullyQualifiedName~Orders.Tests.PricingTests.|FullyQualifiedName~Orders.Tests.PricingTests+'",
+            "the class"
+        )
+        await expect(
+            plan(xunitFile, xunit, "nearest", containing: "using Xunit"),
+            "dotnet test \(proj) --filter 'FullyQualifiedName~Orders.Tests.PricingTests.|FullyQualifiedName~Orders.Tests.PricingTests+|FullyQualifiedName~Orders.Tests.TaxTests.|FullyQualifiedName~Orders.Tests.TaxTests+'",
+            "outside any type: the file"
+        )
+        await expect(plan(xunitFile, xunit, "project", containing: "var x"), "dotnet test \(proj)", "the project")
+        // TUnit: the tree of its own platform, through `dotnet run`.
+        let tproj = "'" + tunitProject + "'"
+        await expect(
+            plan(tunitFile, tunit, "nearest", containing: "await Task.CompletedTask"),
+            "dotnet run --project \(tproj) -- --treenode-filter '/*/Render.Tests/DrawTests/Draws'",
+            "a TUnit test in a block namespace"
+        )
+        await expect(
+            plan(tunitFile, tunit, "class", containing: "await Task.CompletedTask"),
+            "dotnet run --project \(tproj) -- --treenode-filter '/*/Render.Tests/DrawTests/*'", "a TUnit class"
+        )
+        await expect(
+            plan(tunitFile, tunit, "file", containing: "await Task.CompletedTask"),
+            "dotnet run --project \(tproj) -- --treenode-filter '/*/Render.Tests/(DrawTests|OtherTests)/*'",
+            "a TUnit file"
+        )
+        // A project that has no tests is not run as one.
+        let none = await plan(
+            libraryFile,
+            "namespace Lib;\npublic class Thing { public int A() => 1; }\n",
+            "nearest",
+            containing: "Thing"
+        )
+        guard (none["error"] as? String)?.contains("no test framework") == true else {
+            fail("a library was planned as tests: \(describe(none))")
+        }
+        step(
+            "running tests: the test, its class, the file and the project are found in the syntax tree and their commands are right for xUnit and TUnit"
+        )
+    }
+
+    /// C# against a real Roslyn (when there is a .NET SDK and the server is already in Trim's cache:
+    /// `TRIM_CHECK_CSHARP=1`
+    /// lets it download it): what the server asks of its client (the commands inside code actions, lenses and
+    /// completions) and what Trim asks for (the settings), in a small solution.
+    private func csharpSteps() async {
+        let environment = ProcessInfo.processInfo.environment
+        // Its own run (it takes minutes: `scripts/verify.sh` does it), not part of the whole check.
+        guard environment["TRIM_CHECK_ONLY"]?.contains("csharp") == true else { return }
+        let server = TrimServers.cache.appendingPathComponent("roslyn-language-server-\(TrimServers.roslynVersion)")
+            .appendingPathComponent("roslyn-language-server").path
+        guard TrimServers.onPath("dotnet") != nil,
+              FileManager.default.isExecutableFile(atPath: server) || environment["TRIM_CHECK_CSHARP"] == "1"
+        else {
+            step(
+                "(C# not checked: no .NET SDK, or Roslyn is not in Trim's cache yet; `TRIM_CHECK_CSHARP=1` downloads it)"
+            )
+            return
+        }
+        let ctrl = shell
+        let root = RealPath.of(NSTemporaryDirectory()) + "/trim-csharp-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func write(_ path: String, _ text: String) {
+            try? FileManager.default.createDirectory(
+                atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true
+            )
+            try? text.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        let props = "<PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>"
+        write(
+            root + "/Demo.slnx",
+            "<Solution><Project Path=\"Lib/Lib.csproj\" /><Project Path=\"App/App.csproj\" /></Solution>"
+        )
+        write(root + "/Lib/Lib.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\">\(props)</Project>")
+        write(root + "/App/App.csproj", """
+        <Project Sdk="Microsoft.NET.Sdk">\(props.replacingOccurrences(
+            of: "<PropertyGroup>",
+            with: "<PropertyGroup><OutputType>Exe</OutputType>"
+        ))
+          <ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>
+        """)
+        write(root + "/Lib/Pricing.cs", """
+        namespace Lib;
+
+        public class Pricing
+        {
+            private readonly decimal _taxRate = 0.2m;
+
+            public decimal Tax(decimal amount) => amount * _taxRate;
+        }
+        """)
+        let program = """
+        using Lib;
+
+        var pricing = new Pricing();
+        var total = pricing.Tax(10m);
+        int unusedOne = 1;
+        int unusedTwo = 2;
+        int unusedThree = 3;
+        string? name = null;
+        Console.WriteLine(name.Length);
+        Console.WriteLine(total);
+        """
+        write(root + "/App/Program.cs", program)
+        func lua(_ code: String, _ args: [MessagePackValue] = []) async -> MessagePackValue? {
+            try? await ctrl.session.channel.lua(code, args: args)
+        }
+        func patiently(_ what: String, seconds: Int = 150, _ ready: () async -> Bool) async {
+            for _ in 0 ..< seconds * 5 {
+                if await ready() { return }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            let state = await lua("""
+            local names = {}
+            for _, client in ipairs(vim.lsp.get_clients()) do names[#names + 1] = client.name end
+            return vim.inspect({ clients = names, report = require('trim.lsp').report(), buffer = vim.api.nvim_buf_get_name(0),
+              diagnostics = #vim.diagnostic.get(0), picked = vim.g.picked, exit = (require('trim.lsp').exit_of and require('trim.lsp').exit_of('csharp')) or 'n/a' })
+            """)?.stringValue ?? "?"
+            fail("timed out waiting for \(what); \(state.replacingOccurrences(of: "\n", with: " "))")
+        }
+        _ = await lua("vim.cmd('silent! %bwipeout!')")
+        ctrl.move(to: root)
+        await waitAsync("nvim in the fixture") { await lua("return vim.fn.getcwd()")?.stringValue == root }
+        ctrl.open(file: root + "/App/Program.cs", toEditor: true)
+        await waitAsync("Program.cs open") {
+            await lua("return vim.api.nvim_buf_get_name(0)")?.stringValue == root + "/App/Program.cs"
+        }
+        await patiently("Roslyn to answer for the file (it is provisioned on first use)") {
+            await lua("return #vim.diagnostic.get(0) > 0")?.boolValue == true
+        }
+        step("C#: Roslyn is up on a small solution and its diagnostics are in")
+        // The settings Trim answers with: a type of a namespace not imported yet is offered, and taking it adds the
+        // using.
+        _ = await lua("""
+        vim.api.nvim_buf_set_lines(0, -1, -1, false, { 'StringBui' })
+        local last = vim.api.nvim_buf_line_count(0)
+        local bufnr = vim.api.nvim_get_current_buf()
+        local client = vim.lsp.get_clients({ name = 'trim_csharp', bufnr = bufnr })[1]
+        vim.g.probe_labels = nil
+        -- The server builds its index of the types of namespaces not imported in the background: a list that says it is
+        -- incomplete is asked for again (as nvim does while typing).
+        local function ask(attempt)
+          client:request('textDocument/completion', {
+            textDocument = vim.lsp.util.make_text_document_params(0),
+            position = { line = last - 1, character = #'StringBui' }, context = { triggerKind = 1 },
+          }, function(_, result)
+            local items = result and (result.items or result) or {}
+            -- What the list says once for all its items (the server's id of the list, which an item is resolved by) is
+            -- merged into them, as nvim does before it asks to resolve one: without it the server is sent an item it cannot find.
+            local defaults = result and result.itemDefaults or {}
+            local found
+            for _, item in ipairs(items) do
+              if item.label:find('^StringBuilder') then
+                found = vim.tbl_extend('keep', item, defaults)
+                break
+              end
+            end
+            if not found then
+              if attempt >= 40 then vim.g.probe_labels = 'none of ' .. #items return end
+              return vim.defer_fn(function() ask(attempt + 1) end, 1500)
+            end
+            client:request('completionItem/resolve', found, function(_, resolved)
+              vim.g.probe_labels = 'StringBuilder: ' .. vim.json.encode((resolved or {}).additionalTextEdits or {})
+            end, bufnr)
+          end, bufnr)
+        end
+        ask(1)
+        """)
+        await patiently("the completion of an unimported type", seconds: 90) {
+            await lua("return vim.g.probe_labels")?.stringValue != nil
+        }
+        let completion = await lua("return vim.g.probe_labels")?.stringValue ?? ""
+        guard completion.contains("StringBuilder"), completion.contains("System.Text;") else {
+            let asked =
+                await lua(
+                    "return vim.inspect((require('trim.csharp').answered or {})['csharp|completion.dotnet_show_completion_items_from_unimported_namespaces'])"
+                )?
+                .stringValue ?? "?"
+            fail(
+                "a type of an unimported namespace was not offered with its using: \(completion) (the setting answered: \(asked))"
+            )
+        }
+        step("C#: a type of a namespace that is not imported is completed, and brings its using")
+        // The hints: off until asked for; the server answers, and nvim draws them.
+        _ = await lua("require('trim.csharp').toggle_hints()")
+        await patiently("inlay hints", seconds: 60) {
+            await lua("return #vim.lsp.inlay_hint.get({ bufnr = 0 })")?.integerValue ?? 0 > 0
+        }
+        _ = await lua("require('trim.csharp').toggle_hints()")
+        step("C#: inlay hints come from the server and are shown when asked for")
+        // Code actions that Roslyn answers with a command for the client: a choice under a choice, and Fix All.
+        _ = await lua("""
+        vim.g.picked = {}
+        _G.trim_check_want = {}
+        vim.ui.select = function(items, opts, on_choice)
+          local titles = {}
+          for index, item in ipairs(items) do titles[index] = (opts.format_item or tostring)(item) end
+          local seen = vim.g.picked
+          seen[#seen + 1] = titles
+          vim.g.picked = seen
+          local want = table.remove(_G.trim_check_want or {}, 1)
+          local pick
+          for index, title in ipairs(titles) do if want and title:find(want, 1, true) then pick = index break end end
+          vim.schedule(function() on_choice(pick and items[pick] or nil, pick) end)
+        end
+        """)
+        func chosen(_ wants: [String]) async -> String {
+            let list = wants.map { "'" + $0.replacingOccurrences(of: "'", with: "\\'") + "'" }.joined(separator: ", ")
+            _ = await lua("vim.g.picked = {}; _G.trim_check_want = { \(list) }")
+            return ""
+        }
+        // `name.Length`: Introduce local is a command with the choices inside it.
+        _ = await chosen(["Introduce local", "Introduce local for 'name.Length'"])
+        let beforeNested = await lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)")?.arrayValue?.count ?? 0
+        _ = await lua("""
+        local row = 0
+        for number, text in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+          if text:find('name.Length', 1, true) then row = number - 1 break end
+        end
+        local from = vim.api.nvim_buf_get_lines(0, row, row + 1, false)[1]:find('name.Length', 1, true) - 1
+        vim.lsp.buf.code_action({ range = { start = { row + 1, from }, ['end'] = { row + 1, from + 6 } } })
+        """)
+        await patiently("the nested action's edit", seconds: 40) {
+            let now = await lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)")?.arrayValue?.count ?? 0
+            return now > beforeNested
+        }
+        let picked = await lua("return vim.json.encode(vim.g.picked)")?.stringValue ?? ""
+        guard picked.contains("Introduce local for") else { fail("the nested choices were not offered: \(picked)") }
+        step("C#: a code action with choices under it (a command of Roslyn's) shows them and does the one chosen")
+        // Fix All: the same warning three times, removed together.
+        _ = await lua("""
+        vim.cmd('silent! undo')
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.split([==[\(program)]==], '\\n'))
+        """)
+        await patiently("the three warnings", seconds: 60) {
+            await lua("""
+            local n = 0
+            for _, d in ipairs(vim.diagnostic.get(0)) do if d.code == 'CS0219' then n = n + 1 end end
+            return n
+            """)?.integerValue ?? 0 >= 3
+        }
+        _ = await chosen(["Fix All: Remove unused variable", "Document"])
+        _ = await lua("""
+        local d
+        for _, x in ipairs(vim.diagnostic.get(0)) do if x.code == 'CS0219' then d = x break end end
+        vim.lsp.buf.code_action({ context = { diagnostics = { vim.diagnostic.toqflist({ d })[1] and d or d } },
+          range = { start = { d.lnum + 1, d.col }, ['end'] = { d.end_lnum + 1, d.end_col } } })
+        """)
+        await patiently("Fix All to remove the unused variables", seconds: 40) {
+            await lua(
+                "return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\\n'):find('unusedOne', 1, true) == nil"
+            )?
+                .boolValue == true
+        }
+        guard await lua(
+            "return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\\n'):find('unusedThree', 1, true) == nil"
+        )?
+            .boolValue == true else { fail("Fix All in the document left some of the three") }
+        step("C#: Fix All asks where and removes every occurrence there")
+        // The lens that says how many references a declaration has: the references, in Trim's own list.
+        _ = await lua("""
+        local client = vim.lsp.get_clients({ name = 'trim_csharp', bufnr = 0 })[1]
+        local shown
+        package.loaded['trim.usages'].show = function(title, answer) vim.g.probe_refs = title .. ' ' .. #answer.items end
+        vim.lsp.commands['roslyn.client.peekReferences']({ command = 'roslyn.client.peekReferences', arguments = {
+          vim.uri_from_fname(\(String(reflecting: root + "/Lib/Pricing.cs"))), { line = 6, character = 20 } } },
+          { client_id = client.id, bufnr = 0 })
+        """)
+        await patiently("the references of the lens", seconds: 40) {
+            await lua("return vim.g.probe_refs")?.stringValue != nil
+        }
+        await step(
+            "C#: the references lens opens its references as Trim's list does: \(lua("return vim.g.probe_refs")?.stringValue ?? "")"
+        )
+        // (A file with a declaration: the top-level statements of Program.cs have nothing to count.)
+        ctrl.open(file: root + "/Lib/Pricing.cs", toEditor: true)
+        await waitAsync("Pricing.cs open") {
+            await lua("return vim.api.nvim_buf_get_name(0)")?.stringValue == root + "/Lib/Pricing.cs"
+        }
+        // The lens shown: it is a setting the server answers (only then does it count references), and nvim draws what
+        // it gets.
+        _ = await lua("require('trim.csharp').toggle_lens()")
+        await patiently("code lenses", seconds: 60) {
+            await lua("return #vim.lsp.codelens.get({ bufnr = vim.api.nvim_get_current_buf() }) > 0")?.boolValue == true
+        }
+        _ = await lua("require('trim.csharp').toggle_lens()")
+        step("C#: code lens: the references of each declaration, drawn by nvim when asked for")
+        // An override is more than one edit at the place: the command Roslyn puts on the item (found when it is
+        // resolved) makes it.
+        await patiently("Roslyn on Pricing.cs") {
+            await lua(
+                "return #vim.lsp.get_clients({ name = 'trim_csharp', bufnr = vim.api.nvim_get_current_buf() }) > 0"
+            )?
+                .boolValue == true
+        }
+        _ = await lua("""
+        local ok, err = pcall(function()
+        local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+        table.insert(lines, #lines, '    public override ')
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+        vim.g.override_row = #lines - 2
+        local bufnr = vim.api.nvim_get_current_buf()
+        local client = vim.lsp.get_clients({ name = 'trim_csharp', bufnr = bufnr })[1]
+        vim.g.probe_override = nil
+        client:request('textDocument/completion', {
+          textDocument = vim.lsp.util.make_text_document_params(0),
+          position = { line = vim.g.override_row, character = #'    public override ' }, context = { triggerKind = 1 },
+        }, function(_, result)
+          local items = result and (result.items or result) or {}
+          local defaults = result and result.itemDefaults or {}
+          for _, item in ipairs(items) do
+            if item.label:find('^ToString') then
+              item = vim.tbl_extend('keep', item, defaults)
+              return client:request('completionItem/resolve', item, function(_, resolved)
+                local command = resolved and resolved.command
+                if not command then vim.g.probe_override = 'no command' return end
+                local done, failure = pcall(vim.lsp.commands[command.command], command, { client_id = client.id, bufnr = bufnr })
+                vim.g.probe_override = done and command.command or ('ERR ' .. tostring(failure))
+              end, bufnr)
+            end
+          end
+          vim.g.probe_override = 'no ToString in ' .. #items
+        end, bufnr)
+        end)
+        if not ok then vim.g.probe_override = 'ERR ' .. tostring(err) end
+        """)
+        await patiently("the override completion", seconds: 40) {
+            await lua("return vim.g.probe_override")?.stringValue != nil
+        }
+        let override = await lua("return vim.g.probe_override")?.stringValue ?? ""
+        guard override == "roslyn.client.completionComplexEdit"
+        else { fail("the override's item had no complex edit: \(override)") }
+        await patiently("the override's body", seconds: 20) {
+            await lua(
+                "return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\\n'):find('base.ToString()', 1, true) ~= nil"
+            )?
+                .boolValue == true
+        }
+        step("C#: an override completion (an edit of several lines, a command of Roslyn's) writes the method")
+    }
+
     private func lspShotsSteps() async {
         let environment = ProcessInfo.processInfo.environment
         guard let out = environment["TRIM_LSP_SHOTS"], let casesPath = environment["TRIM_LSP_CASES"],

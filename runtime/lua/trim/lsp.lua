@@ -31,16 +31,8 @@ end
 
 --- Roslyn looks at the files it has open unless told the whole solution is to be analysed: it asks the client for
 --- settings (`workspace/configuration`), and says when its projects are loaded.
-local roslyn_settings = {
-  ['csharp|background_analysis.dotnet_analyzer_diagnostics_scope'] = 'fullSolution',
-  ['csharp|background_analysis.dotnet_compiler_diagnostics_scope'] = 'fullSolution',
-}
 local roslyn_handlers = {
-  ['workspace/configuration'] = function(_, params)
-    local answer = {}
-    for index, item in ipairs(params.items or {}) do answer[index] = roslyn_settings[item.section] or vim.NIL end
-    return answer
-  end,
+  ['workspace/configuration'] = function(err, params) return require('trim.csharp').configuration(err, params) end,
   ['workspace/projectInitializationComplete'] = function(_, _, ctx)
     vim.defer_fn(function()
       local client = vim.lsp.get_client_by_id(ctx.client_id)
@@ -141,7 +133,10 @@ local function config_at(name, spec, root, command)
     get_language_id = spec.razor and require('sill.roslyn').language_id or nil,
     handlers = vim.tbl_extend('force', spec.razor and require('sill.roslyn').razor_handlers() or {}, spec.handlers or {}, {
       ['textDocument/publishDiagnostics'] = function(...) return M.publish(...) end,
-      ['workspace/diagnostic/refresh'] = function(_, _, ctx)
+      ['workspace/diagnostic/refresh'] = function(err, result, ctx)
+        -- Open files are asked again by nvim (a server that answers by pull, as Roslyn does, says its analysis has changed);
+        -- the files that are not open are Trim's.
+        pcall(vim.lsp.handlers['workspace/diagnostic/refresh'], err, result, ctx)
         M.refresh(ctx.client_id)
         return vim.NIL
       end,
@@ -589,6 +584,9 @@ function M.ready(name, command)
 end
 
 --- A server's process ended. Told it was stopped on purpose, that is the end; else it crashed.
+--- How a server last exited, as a sentence (for the check and for `:TrimLsp status`).
+function M.exit_of(name) return state_of(name).last_exit end
+
 function M.exited(name, code, signal)
   require('trim.diag').clear_remote('trim_' .. name)
   for key, entry in pairs(M.progress) do
@@ -602,6 +600,7 @@ function M.exited(name, code, signal)
   if (code == 0) and (signal == 0 or signal == nil) then return set(name, 'stopped') end
   local st = state_of(name)
   local now = vim.uv.now()
+  st.last_exit = ('code %s signal %s'):format(tostring(code), tostring(signal))
   st.deaths[#st.deaths + 1] = now
   st.deaths = vim.tbl_filter(function(t) return now - t < M.window end, st.deaths)
   if #st.deaths >= M.max_deaths then
@@ -791,6 +790,8 @@ end
 
 function M.setup()
   vim.filetype.add({ extension = { razor = 'razor', cshtml = 'razor' } })
+  require('trim.csharp').setup()
+  require('trim.dotnet_test').setup()
   -- Razor's HTML bridge (sill.razor_html) asks `sill.servers` for the HTML server: here Trim's own way of having one.
   package.loaded['sill.servers'] = package.loaded['sill.servers'] or { want = function(name, _, fn) M.want(name, fn) end }
   local group = vim.api.nvim_create_augroup('TrimLsp', { clear = true })
@@ -823,6 +824,7 @@ function M.setup()
       -- Servers other than Roslyn say what is wrong with every file once they are up.
       local client = vim.lsp.get_client_by_id(args.data.client_id)
       if client and client.name:match('^trim_') then M.complete(client, args.buf) end
+      if client and client.name == 'trim_csharp' then require('trim.csharp').attach(client, args.buf) end
       if client and client.name:match('^trim_') and client.name ~= 'trim_csharp' and not client.trim_scanned then
         client.trim_scanned = true
         vim.defer_fn(function() M.workspace_diagnostics(client) end, 500)
@@ -852,6 +854,9 @@ function M.setup()
       map('<leader>ld', vim.diagnostic.open_float, 'Line diagnostics')
       map('<leader>ll', vim.diagnostic.setloclist, 'Diagnostics list')
       map('<leader>lR', function() require('trim.lsp').restart_for(args.buf) end, 'Restart the language server')
+      map('<leader>lh', function() require('trim.csharp').toggle_hints() end, 'Inlay hints on or off')
+      map('<leader>lc', function() require('trim.csharp').toggle_lens() end, 'Code lens on or off')
+      map('<leader>lL', function() vim.lsp.codelens.run() end, 'Follow the code lens on this line')
     end,
   })
   vim.api.nvim_create_user_command('TrimLsp', function(opts)
