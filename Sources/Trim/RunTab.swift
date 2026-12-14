@@ -215,12 +215,19 @@ extension TrimWindowController {
             }
             return focusEditor()
         }
+        revealRunPane()
+        focus(.run)
+    }
+
+    /// The Run pane in view, the build pane stepping aside, its list made again if it was out of sight.
+    func revealRunPane() {
+        let pane = ensureRunPane()
+        guard pane.isHidden else { return }
         runPane?.isHidden = true
         if modes.surface == .terminal { terminalGone() }
         pane.isHidden = false
         view.needsLayout = true
         reloadRunList()
-        focus(.run)
     }
 
     /// The minimize button: the Run pane goes, the keyboard back in the code.
