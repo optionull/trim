@@ -1507,7 +1507,7 @@ final class TrimWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
                             guard !Task.isCancelled else { return }
                             picker?.set(hits.map {
                                 PickerItem(
-                                    id: "\($0.path)\t\($0.line)", title: $0.text, detail: "\($0.path):\($0.line)",
+                                    id: "\($0.path)\t\($0.line)", title: $0.text, second: "\($0.path):\($0.line)",
                                     file: ($0.path as NSString).lastPathComponent
                                 )
                             }, current: nil)
