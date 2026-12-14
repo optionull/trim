@@ -16,6 +16,9 @@ M.defaults = {
   { '<leader>P', '<Plug>(trim-packages)', 'Packages' },
   { '<leader>ff', '<Plug>(trim-find)', 'Find file' },
   { '<leader>fg', '<Plug>(trim-grep)', 'Find in files' },
+  -- Code browsing under `g` too (with gd gy gr gI, and gs gS of the language server): `gf` stays nvim's, the file under the cursor.
+  { 'gF', '<Plug>(trim-find)', 'Find file' },
+  { 'gG', '<Plug>(trim-grep)', 'Find in files' },
   { '<leader>rr', '<Plug>(trim-run)', 'Run' },
   { '<leader>rb', '<Plug>(trim-build)', 'Build' },
   { '<leader>rp', '<Plug>(trim-run-pick)', 'Choose what to run' },
