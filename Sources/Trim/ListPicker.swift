@@ -13,6 +13,10 @@ struct PickerItem: Equatable {
     var glyph = ""
     /// Quiet text after the title (what a package is).
     var subtitle = ""
+    /// A second line under the title (a result's place: `src/Order.cs:12`), quiet; its start is cut when it is long,
+    /// for
+    /// the file's name is at its end.
+    var second = ""
     /// A file's name, to take the icon from (the tree's, in colour).
     var file: String?
     /// What is chosen now: marked with a dot.
@@ -136,6 +140,7 @@ final class PickerRowsView: NSView {
 
     var items: [PickerItem] = [] {
         didSet {
+            tall = items.contains { !$0.second.isEmpty }
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
         }
@@ -149,7 +154,30 @@ final class PickerRowsView: NSView {
     private var offset: CGFloat = 0
     private var hovered: String?
 
-    var rowHeight: CGFloat { max(look.rowHeight + 4, 24) }
+    /// Some rows say more under their title: all rows are then as high as two lines.
+    private(set) var tall = false
+    var rowHeight: CGFloat {
+        let one = max(look.rowHeight + 4, 24)
+        return tall ? one + ceil(look.smallFont.pointSize * 1.35) + 2 : one
+    }
+
+    /// One line, cut with an ellipsis (at the end, or at the start for a path): text is never wrapped under the next
+    /// row.
+    static func line(
+        _ text: String,
+        _ attributes: [NSAttributedString.Key: Any],
+        cut: NSLineBreakMode = .byTruncatingTail
+    )
+        -> NSAttributedString
+    {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = cut
+        return NSAttributedString(
+            string: text,
+            attributes: attributes.merging([.paragraphStyle: style]) { _, new in new }
+        )
+    }
+
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for _: NSEvent?) -> Bool { true }
@@ -181,6 +209,9 @@ final class PickerRowsView: NSView {
         for (index, item) in items.enumerated() {
             let rect = NSRect(x: 0, y: CGFloat(index) * rowHeight - offset, width: bounds.width, height: rowHeight)
             guard rect.intersects(bounds) else { continue }
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+            defer { NSGraphicsContext.restoreGraphicsState() }
             if item.id == cursor {
                 look.focusedSelection.setFill()
                 NSBezierPath(roundedRect: rect.insetBy(dx: 6, dy: 0), xRadius: 6, yRadius: 6).fill()
@@ -223,16 +254,27 @@ final class PickerRowsView: NSView {
                 right -= 10
             }
             let color = item.id == cursor || item.isCurrent ? look.text : look.muted
-            let title = NSAttributedString(string: item.title, attributes: [.font: look.font, .foregroundColor: color])
+            let title = Self.line(item.title, [.font: look.font, .foregroundColor: color])
+            let titleHeight = title.size().height
+            let secondHeight = ceil(look.smallFont.pointSize * 1.35)
+            // Two lines (a result and where it is) stand together in the row; one line is centred.
+            let top = item.second.isEmpty ? rect.midY - titleHeight / 2
+                : rect.midY - (titleHeight + secondHeight + 1) / 2
             title.draw(
-                with: NSRect(
-                    x: x,
-                    y: rect.midY - title.size().height / 2,
-                    width: max(0, right - x),
-                    height: title.size().height
-                ),
-                options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin]
+                with: NSRect(x: x, y: top, width: max(0, right - x), height: titleHeight),
+                options: [.usesLineFragmentOrigin]
             )
+            if !item.second.isEmpty {
+                let place = Self.line(
+                    item.second,
+                    [.font: look.smallFont, .foregroundColor: RowColors.quiet(look, selected: item.id == cursor)],
+                    cut: .byTruncatingHead
+                )
+                place.draw(
+                    with: NSRect(x: x, y: top + titleHeight + 1, width: max(0, right - x), height: secondHeight),
+                    options: [.usesLineFragmentOrigin]
+                )
+            }
             if !item.subtitle.isEmpty {
                 let after = x + ceil(title.size().width) + 12
                 if after < right - 30 {
@@ -248,7 +290,7 @@ final class PickerRowsView: NSView {
                             x: after, y: rect.midY - quiet.size().height / 2, width: right - after,
                             height: quiet.size().height
                         ),
-                        options: [.truncatesLastVisibleLine, .usesLineFragmentOrigin]
+                        options: [.usesLineFragmentOrigin]
                     )
                 }
             }
@@ -483,14 +525,14 @@ final class ListPickerView: NSView {
 
     override func layout() {
         super.layout()
-        let width = embedded ? bounds.width : min(wide ? 820 : 520, bounds.width - 32)
+        let width = embedded ? bounds.width : min(wide ? 960 : 520, bounds.width - 32)
         // In a pane the heading shows only while filtering (the tab says what the list is), and the toggles are
         // slimmer.
         let hidesHeader = embedded && filter == nil
         let headerHeight = hidesHeader ? 0 : ceil(look.rowHeight) + 16
         header.isHidden = hidesHeader
         let chipsHeight = chips.isEmpty || embedded ? 0 : ChipsView.height
-        let shown = CGFloat(min(max(visible.count, 1), wide ? 14 : Self.maxRows))
+        let shown = CGFloat(min(max(visible.count, 1), rows.tall ? 9 : wide ? 14 : Self.maxRows))
         let height = embedded ? bounds.height : headerHeight + chipsHeight + shown * ceil(rows.rowHeight) + 12
         chipsView.isHidden = chips.isEmpty || embedded
         chipsView.frame = NSRect(x: 0, y: headerHeight, width: width, height: chipsHeight)

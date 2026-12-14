@@ -42,9 +42,9 @@ Each is bound only where your config has nothing there.
 | `<leader>F` | Font. |
 | `<leader>P` | Packages. |
 | `<leader>W` | Walkthroughs. |
-| `<leader>ff`, `<leader>fg` | Find files, find text. |
+| `<leader>ff`, `<leader>fg`, `gF`, `gG` | Find files, find text. |
 | `<leader>rr`, `rb`, `rp`, `rt`, `rx`, `rq` | Run, build, choose, terminal, close, problems. |
 | `<leader>ls`, `lS`, `la`, `lr`, `lf`, `ld`, `ll`, `lR` | Symbols, workspace symbols, actions, rename, format, diagnostics, restart servers. |
 
-In normal mode with a language server: `gd`, `gy`, `gr`, `gI`, `K`. In insert mode: Tab, Shift-Tab, Enter, Ctrl-Space,
+In normal mode with a language server: `gd`, `gy`, `gr`, `gI` (definition, type, usages, implementations), `gs` and `gS` (symbols of the file, of the workspace), `K`. In insert mode: Tab, Shift-Tab, Enter, Ctrl-Space,
 Ctrl-S, Alt-Down and Alt-Up (see [Completion](../code/completion.md)).

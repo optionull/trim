@@ -2858,6 +2858,28 @@ struct TrimCheck {
         guard await lua("return vim.fn.line('.')")?.integerValue == 3
         else { fail("the cursor is not on the line found") }
         step("grep finds the line as text and Return opens the file on it")
+        // Results are two lines (the text, then where it is), each cut at the end of its row: long text is never
+        // wrapped over
+        // the row below.
+        shell.showGrep(nil)
+        await wait("the grep list again") { shell.listPicker != nil }
+        guard let again = shell.listPicker else { fail("no grep list") }
+        let long = "public static readonly Gen<IReadOnlyList<ItemStatus>> Statuses = Gen.Enum<ItemStatus>().List[1, 4].Select(x => x)"
+        again.set((0 ..< 6).map { index in
+            PickerItem(
+                id: "p\(index)", title: index % 2 == 0 ? long : "private readonly HttpClient client;",
+                second: "docs/stages/02-domain-aggregate/tests/Skel.Domain.Tests/Generators/Generators\(index).cs:\(10 + index)",
+                file: "Generators.cs"
+            )
+        }, current: "p1")
+        again.layoutSubtreeIfNeeded()
+        let single = (again.rows.look.rowHeight + 4)
+        guard again.rows.tall,
+              again.rows.rowHeight > single + 8
+        else { fail("rows with a second line are not taller: \(again.rows.rowHeight)") }
+        shot(again, "find-in-files")
+        step("find in files: a result is its text over where it is, in a taller row, cut and not wrapped")
+        shell.escape()
         // Escape at once, and the leader and the command.
         shell.showFinder(nil)
         await wait("the finder again") { shell.listPicker != nil }

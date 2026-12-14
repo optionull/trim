@@ -168,6 +168,8 @@ struct KeysLuaTests {
         local bound = keys.apply()
         assert(#bound == #keys.defaults, 'all bound: ' .. #bound)
         assert(vim.fn.maparg('<leader>w', 'n') ~= '' and vim.fn.maparg('<leader>t', 'n') ~= '')
+        assert(vim.fn.maparg('gF', 'n') ~= '' and vim.fn.maparg('gG', 'n') ~= '', 'find under g')
+        assert(vim.fn.maparg('gf', 'n') == '', 'gf stays nvim')
         """)
     }
 
