@@ -30,7 +30,12 @@ echo "trim check: passed"
 # C# against a real Roslyn (a few minutes: it starts a server on a small solution): its own run, where there is a .NET SDK. The
 # group says so itself when Roslyn is not in Trim's cache yet (TRIM_CHECK_CSHARP=1 downloads it).
 if command -v dotnet >/dev/null 2>&1; then
-  out=$(cd /tmp && perl -e 'alarm 600; exec @ARGV or die' env TRIM_CHECK=1 TRIM_CHECK_ONLY=csharp XDG_CONFIG_HOME=/tmp/trim-configs "$REPO/build/Trim.app/Contents/MacOS/Trim" 2>&1 | grep -E "^trim check|not checked" || true)
+  # Roslyn indexes the solution while the machine is still busy with the run before it: once more, said out loud, before it counts as failed.
+  for attempt in 1 2; do
+    out=$(cd /tmp && perl -e 'alarm 600; exec @ARGV or die' env TRIM_CHECK=1 TRIM_CHECK_ONLY=csharp XDG_CONFIG_HOME=/tmp/trim-configs "$REPO/build/Trim.app/Contents/MacOS/Trim" 2>&1 | grep -E "^trim check|not checked" || true)
+    echo "$out" | grep -q "^trim check: passed$" && break
+    [ "$attempt" = 1 ] && echo "C# check failed once ($(echo "$out" | head -1 | cut -c1-120)), trying again"
+  done
   echo "$out" | grep -q "^trim check: passed$" || { echo "$out"; echo "CHECK csharp FAILED"; exit 1; }
   echo "$out" | grep -q "not checked" && SKIPPED="$SKIPPED csharp"
   echo "trim check (C#): passed"

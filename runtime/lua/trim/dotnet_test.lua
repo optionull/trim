@@ -212,6 +212,64 @@ function M.plan(buf, scope, row, col)
   return nil, 'nothing to run here'
 end
 
+--- Every test method of C# source: `{ namespace, types, method, row }` (row 0-based), in the order written.
+function M.tests_of(source)
+  local ok, parser = pcall(vim.treesitter.get_string_parser, source, 'c_sharp')
+  if not ok or not parser then return {} end
+  local root = parser:parse()[1]:root()
+  local found = {}
+  local function visit(node)
+    for child in node:iter_children() do
+      if child:type() == 'method_declaration' and is_test(child, source) then
+        found[#found + 1] = {
+          namespace = namespace_of(child, root, source), types = types_of(child, source), method = name_of(child, source),
+          row = (child:start()),
+        }
+      end
+      visit(child)
+    end
+  end
+  visit(root)
+  return found
+end
+
+--- `gT`: the tests of the project, as a list to jump to one.
+function M.list()
+  local root = vim.fn.getcwd()
+  local files = vim.fn.systemlist({
+    'git', '-C', root, 'grep', '-l', '-E', '--untracked', '-e',
+    '\\[(Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod|SkippableFact|SkippableTheory)\\b', '--', '*.cs',
+  })
+  if vim.v.shell_error > 1 then
+    -- Not a repository: grep walks the folder (what a build leaves is skipped).
+    files = vim.fn.systemlist({
+      'grep', '-rlE', '--include=*.cs', '--exclude-dir=bin', '--exclude-dir=obj', '--exclude-dir=.git', '-e',
+      '\\[(Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod|SkippableFact|SkippableTheory)\\b', root,
+    })
+    for index, file in ipairs(files) do files[index] = file:sub(#root + 2) end
+  end
+  table.sort(files)
+  local rows, targets = {}, {}
+  for _, file in ipairs(files) do
+    local lines = vim.fn.readfile(root .. '/' .. file)
+    for _, test in ipairs(M.tests_of(table.concat(lines, '\n'))) do
+      rows[#rows + 1] = {
+        title = table.concat(test.types, '.') .. '.' .. test.method,
+        detail = file .. ':' .. (test.row + 1), file = vim.fs.basename(file),
+      }
+      targets[#targets + 1] = { path = root .. '/' .. file, line = test.row + 1 }
+    end
+  end
+  if #rows == 0 then return vim.notify('Tests: none found in this project', vim.log.levels.INFO) end
+  require('trim.ui').pick('Tests (' .. #rows .. ')', rows, function(index)
+    local target = index and targets[index]
+    if not target then return end
+    vim.cmd.edit(vim.fn.fnameescape(target.path))
+    pcall(vim.api.nvim_win_set_cursor, 0, { target.line, 0 })
+    vim.cmd('normal! zz')
+  end)
+end
+
 M.last = nil
 
 local function send(plan)
@@ -250,6 +308,7 @@ function M.setup()
       map('<leader>rf', function() M.run('file') end, 'Run the tests of this file')
       map('<leader>ra', function() M.run('project') end, 'Run all the tests of this project')
       map('<leader>rl', M.again, 'Run the last tests again')
+      map('gT', M.list, 'Tests of the project: jump to one')
     end,
   })
 end

@@ -2880,6 +2880,35 @@ struct TrimCheck {
         shot(again, "find-in-files")
         step("find in files: a result is its text over where it is, in a taller row, cut and not wrapped")
         shell.escape()
+        // Jump to anything: a file by its name, and a line of text, in one list, each of its own kind.
+        shell.findAnything()
+        await wait("the jump list") { shell.listPicker != nil }
+        guard let anything = shell.listPicker, shell.modes.label(editorMode: "normal") == "JUMP TO ANYTHING"
+        else { fail("jump to anything did not come up as a mode") }
+        await wait("the files of the workspace for it") { !anything.all.isEmpty }
+        type("findermarker", into: anything)
+        await wait("a line of text in the list") {
+            anything.all.contains { $0.id.hasPrefix("text\t") && $0.title.contains("findermarker") }
+        }
+        anything.set(
+            TrimWindowController.anythingItems(
+                files: ["finder-fixture/src/finder-beta.swift"],
+                symbols: [AnythingSymbol(
+                    name: "Order",
+                    kind: "Class",
+                    container: "Shop",
+                    path: folder + "/src/finder-beta.swift",
+                    line: 3
+                )],
+                hits: [], root: shell.workspace
+            ), current: "symbol\t\(folder)/src/finder-beta.swift\t3"
+        )
+        guard anything.all.map({ $0.id.split(separator: "\t").first.map(String.init) ?? "" }) == ["file", "symbol"],
+              anything.all[1].detail.contains("Class in Shop"), anything.all[1].glyph != ""
+        else { fail("the kinds of row: \(anything.all.map(\.id))") }
+        anything.keyDown(with: key("\r", code: 36))
+        await waitAsync("the symbol's file to open at its line") { await buffer() == folder + "/src/finder-beta.swift" }
+        step("g.: files, symbols and lines of text in one list, each of its kind, and Return goes to the line")
         // Escape at once, and the leader and the command.
         shell.showFinder(nil)
         await wait("the finder again") { shell.listPicker != nil }
@@ -5117,6 +5146,22 @@ struct TrimCheck {
         guard (none["error"] as? String)?.contains("no test framework") == true else {
             fail("a library was planned as tests: \(describe(none))")
         }
+        // `gT`: every test of the project, found in the syntax trees, as a list to jump to one.
+        let listed = try? await shell.session.channel.lua("""
+        vim.cmd('cd \(root)')
+        local got
+        require('trim.ui').pick = function(title, rows, on_choice) got = { title = title, rows = rows } end
+        require('trim.dotnet_test').list()
+        if not got then return 'nothing listed' end
+        local names = {}
+        for _, row in ipairs(got.rows) do names[#names + 1] = row.title end
+        return got.title .. ' | ' .. table.concat(names, ',')
+        """)
+        guard let listing = listed?.stringValue, listing.hasPrefix("Tests ("),
+              listing.contains("PricingTests.Total_adds_lines"), listing.contains("PricingTests.Nested.Inner"),
+              listing.contains("DrawTests.Draws")
+        else { fail("the tests of the project: \(listed?.stringValue ?? "no answer")") }
+        step("gT lists the tests of the project, nested classes and a TUnit project too")
         // The way from the key to the pane: what `<leader>rl` sends runs in the Run pane and its output is shown there.
         _ = try? await shell.session.channel.lua("""
         require('trim.dotnet_test').last = { title = 'Tests: end to end', command = 'echo tests-ran-$((6*7))', directory = '/tmp' }
@@ -5369,6 +5414,18 @@ struct TrimCheck {
         await waitAsync("Pricing.cs open") {
             await lua("return vim.api.nvim_buf_get_name(0)")?.stringValue == root + "/Lib/Pricing.cs"
         }
+        // Jump to anything's symbols: what the server knows by a name, in any file of the solution.
+        await patiently("the symbols of the solution by name", seconds: 60) {
+            await lua("""
+            local found = require('trim.jump').symbols('Tax')
+            vim.g.probe_symbols = vim.inspect(found)
+            for _, symbol in ipairs(found) do
+              if symbol.name:find('Tax') and symbol.path:find('Pricing.cs', 1, true) and symbol.line >= 1 then return true end
+            end
+            return false
+            """)?.boolValue == true
+        }
+        step("C#: the symbols of the solution by name, with their file and line, for jump to anything")
         // The lens shown: it is a setting the server answers (only then does it count references), and nvim draws what
         // it gets.
         _ = await lua("require('trim.csharp').toggle_lens()")
