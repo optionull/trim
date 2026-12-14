@@ -1701,6 +1701,27 @@ struct TrimCheck {
             guard pane.isHidden, shell.modes.surface == .editor else { fail("minimize left the Run pane or its mode") }
             shell.closeTerminal(nil)
             step("minimize puts the Run pane away and the keyboard back in the code")
+            // A test run from the editor: the pane comes up, and a run of the same name takes the same tab.
+            func test(_ command: String) {
+                shell.editorRun(
+                    "{\"title\": \"Tests: Same\", \"command\": \"\(command)\", \"kind\": \"test\"}"
+                )
+            }
+            let tabs = pane.sessions.count
+            test("echo first-try")
+            guard !pane.isHidden, pane.sessions.count == tabs + 1, let tried = pane.current
+            else { fail("a test run did not bring the Run pane up with its tab") }
+            await wait("the first test run to end") { tried.status == .exited(0) }
+            pane.onMinimize?()
+            test("echo second-try")
+            guard !pane.isHidden, pane.sessions.count == tabs + 1, pane.current === tried,
+                  tried.entry.command == "echo second-try"
+            else { fail("a test run of the same name did not come up in its tab: \(pane.sessions.map(\.entry.title))") }
+            await wait("the second test run's output") {
+                tried.status == .exited(0) && tried.screenText()?.contains("second-try") == true
+            }
+            pane.onMinimize?()
+            step("a test run brings the Run pane up, and runs again in the tab of the same name")
         #else
             step("built without GhosttyKit: the Run pane was not exercised")
         #endif

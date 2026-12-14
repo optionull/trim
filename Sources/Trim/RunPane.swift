@@ -37,11 +37,10 @@ enum RunPlacement: Equatable {
             ))
         }
 
-        /// Runs `entry` in the Run pane, in a terminal of its own with its own tab (`replacing` the tab of an earlier
-        /// run to
-        /// run it again). The command's line is printed first as in a shell, and its exit code is written to a file
-        /// when it
-        /// ends, which shows on its tab.
+        /// Runs `entry` in the Run pane, which comes up if it is not showing, in a terminal of its own. Its tab is the
+        /// one `replacing` names, else that of an earlier run of the same name, else a new one. The command's line is
+        /// printed first as in a shell, and its exit code is written to a file
+        /// when it ends, which shows on its tab.
         func runInRunPane(_ entry: RunEntry, replacing existing: RunSession? = nil) {
             guard view != nil else { return }
             let pane = ensureRunPane()
@@ -53,8 +52,8 @@ enum RunPlacement: Equatable {
             surface.onFocus = { [weak self] in self?.runFocused() }
             let screen: () -> String? = { [weak surface] in surface?.screenText() }
             let session: RunSession
-            if let existing {
-                pane.restart(existing, terminal: surface, marker: marker, screenText: screen)
+            if let existing = existing ?? pane.session(for: entry) {
+                pane.restart(existing, entry: entry, terminal: surface, marker: marker, screenText: screen)
                 session = existing
             } else {
                 session = RunSession(entry: entry, terminal: surface, marker: marker, screenText: screen)
@@ -62,6 +61,7 @@ enum RunPlacement: Equatable {
             }
             UserDefaults.standard.set(entry.id, forKey: "trim.lastRun." + workspace)
             watchRun(session, in: pane)
+            revealRunPane()
             focus(.run)
         }
 

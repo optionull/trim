@@ -29,7 +29,9 @@ The **Run** tab lists everything, each row saying what kind it is and the file i
 (make, npm, dotnet, VS Code, yours) in the header filters the list, and the details of the highlighted row
 (command, folder, environment) are under it.
 
-Return runs one. From then on only its output shows, in a tab of its own.
+Return runs one. From then on only its output shows, in a tab of its own. Running something of the same name again
+(a test class, say) uses that tab. A run started from the editor or a walkthrough brings the pane up if it is not
+showing.
 
 ![A run's output in its own tab](../images/shots/run-output.png)
 

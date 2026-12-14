@@ -135,9 +135,22 @@ final class RunPaneView: NSView {
         select(.session(session.id))
     }
 
-    /// It runs again, in the same tab: the new terminal replaces the old.
-    func restart(_ session: RunSession, terminal: NSView, marker: String, screenText: @escaping () -> String?) {
+    /// The tab a run of `entry` goes in again: one of the same name from the same source, the one showing first.
+    func session(for entry: RunEntry) -> RunSession? {
+        let same = { (session: RunSession) in
+            session.entry.title == entry.title && session.entry.source == entry.source
+        }
+        return current.flatMap { same($0) ? $0 : nil } ?? sessions.last(where: same)
+    }
+
+    /// It runs again, in the same tab: the new terminal replaces the old, and `entry` (its command may have changed
+    /// since) is what the tab runs from now on.
+    func restart(
+        _ session: RunSession, entry: RunEntry, terminal: NSView, marker: String,
+        screenText: @escaping () -> String?
+    ) {
         session.terminal.removeFromSuperview()
+        session.entry = entry
         session.terminal = terminal
         session.marker = marker
         session.screenText = screenText
