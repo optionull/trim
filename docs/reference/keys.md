@@ -43,6 +43,8 @@ Each is bound only where your config has nothing there.
 | `<leader>P` | Packages. |
 | `<leader>W` | Walkthroughs. |
 | `<leader>ff`, `<leader>fg`, `gF`, `gG` | Find files, find text. |
+| `g.` | Jump to anything: files, symbols (classes, methods) and lines of text in one list. |
+| `gT` | The tests of the project (C#), to jump to one. |
 | `<leader>rr`, `rb`, `rp`, `rt`, `rx`, `rq` | Run, build, choose, terminal, close, problems. |
 | `<leader>ls`, `lS`, `la`, `lr`, `lf`, `ld`, `ll`, `lR` | Symbols, workspace symbols, actions, rename, format, diagnostics, restart servers. |
 

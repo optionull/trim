@@ -899,6 +899,8 @@ final class TrimWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
     })
     vim.keymap.set('n', '<Plug>(trim-find)', function() tell('trim_find', 'files') end, { desc = 'Find file' })
     vim.keymap.set('n', '<Plug>(trim-grep)', function() tell('trim_find', 'grep') end, { desc = 'Find in files' })
+    vim.keymap.set('n', '<Plug>(trim-anything)', function() tell('trim_find', 'anything') end, { desc = 'Jump to anything' })
+    vim.api.nvim_create_user_command('TrimJump', function() tell('trim_find', 'anything') end, { desc = 'Jump to a file, a symbol or a line of text' })
     vim.api.nvim_create_user_command('TrimFind', function() tell('trim_find', 'files') end, { desc = 'Find a file in the workspace' })
     vim.api.nvim_create_user_command('TrimGrep', function() tell('trim_find', 'grep') end, { desc = 'Find text in the workspace' })
     vim.keymap.set('n', '<Plug>(trim-theme)', function() tell('trim_theme_pick', '') end, { desc = 'Colour scheme' })
@@ -1013,7 +1015,10 @@ final class TrimWindowController: NSObject, NSWindowDelegate, NSMenuItemValidati
             case "zen": toggleZen(nil)
             default: runDefault(nil)
             }
-        case "trim_find": findFiles(grep: args.first?.stringValue == "grep")
+        case "trim_find":
+            if args.first?.stringValue == "anything" { findAnything() } else {
+                findFiles(grep: args.first?.stringValue == "grep")
+            }
         case "trim_theme_set":
             if let name = args.first?.stringValue, !name.isEmpty { TrimSettings.set(
                 ["theme", "colorscheme"],
